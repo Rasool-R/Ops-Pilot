@@ -1,14 +1,34 @@
-# OpsPilot — Telemetry Pipeline Contracts and Exposure Review
+# Telemetry contracts
 
-## 1. Approved Scrape & Metric Boundaries
-Prometheus scrapes `ecomm-simulator:8001/metrics` every 10s and evaluates `monitoring/alert_rules.yaml` every 15s. Only the following 4 metrics are exposed to OpsPilot tools:
-- `http_requests_5xx_rate` (unit: `ratio`)
-- `http_request_latency_p95` (unit: `ms`)
-- `pg_stat_activity_active_connections` (unit: `connections`)
-- `pg_pool_wait_time_ms` (unit: `ms`)
+## Metrics (allowlisted names; label `service`)
+| Metric | Unit | Healthy | Faulted (simulator) |
+|---|---|---|---|
+| `http_requests_5xx_rate` | ratio (0–1) | 0.001 | 0.24 |
+| `http_request_latency_p95` | ms | 120 | 2400 |
+| `pg_stat_activity_active_connections` (service=postgres) | count | 26 | 100 |
+| `pg_pool_wait_time_ms` (service=order-service) | ms | 4 | 4800 |
 
-## 2. Telemetry Exposure Review (Phase 10 Security Gate)
-1. **Network Binding:** Prometheus (`9090`), Alertmanager (`9093`), and Simulator (`8001`) ports are bound strictly to `127.0.0.1` in `docker-compose.yaml` so telemetry endpoints are never exposed to public interfaces.
-2. **Credential Stripping in UI Links:** Dashboard URLs rendered in the Incident UI strip any `user:password@` segments via `sanitize_dashboard_base_url` before presentation.
-3. **Hidden Ground Truth:** Simulator `/metrics` and `/telemetry/logs` never expose internal scenario names or root-cause flags.
-4. **Bounded Retention:** Prometheus TSDB retention is capped at `24h` (`--storage.tsdb.retention.time=24h`) to prevent unbounded disk exhaustion.
+Thresholds (`agents/domain.py`): 5xx ≥ 0.05, p95 ≥ 1000 ms, pool wait > 1000 ms, connections ≥ 95.
+Recovery thresholds: 5xx < 0.05, pool wait < 100 ms, connections < 95.
+
+## Adapters
+| Adapter | Source label | Notes |
+|---|---|---|
+| `PrometheusTelemetryAdapter` | `prometheus` | `GET /api/v1/query` with a **range-vector selector** (`metric{service="x"}[Ns]`) so datapoints carry their real scrape timestamps. `query_range` is deliberately not used: it stamps carried-forward stale values with the step time and would defeat freshness checks. |
+| `HttpLogBackendAdapter` | `log_backend_http` | `GET /telemetry/logs?service_id=&limit=` |
+| `CompositeTelemetryAdapter` | – | Prometheus metrics + HTTP logs (selected when `USE_MOCK_TELEMETRY=false`) |
+| `SimulatorHttpTelemetryAdapter` | `prometheus_http` | parses the simulator `/metrics` text directly |
+| `MockTelemetryAdapter` | `mock` | shares a `MockEnvironment` with the mock executor, so a live mock remediation really clears the mock fault |
+
+## Error semantics
+Every adapter returns a structured `error` (`NO_DATA`, `PROMETHEUS_UNAVAILABLE`,
+`PROMETHEUS_QUERY_ERROR`, `PAYLOAD_TOO_LARGE`, `HTTP_METRICS_ERROR`, `HTTP_LOGS_ERROR`, …) with a
+`retryable` flag. **Absence of data is never converted into a value** (the previous implementation
+returned `0.0`, i.e. "healthy"). NaN/Inf samples are dropped. Responses larger than
+`TELEMETRY_MAX_PAYLOAD_BYTES` are refused; bounds: ≤ 5 metric points, ≤ 10–20 log lines.
+
+## Freshness rule for verification
+A sample counts only if **every** datapoint is newer than the moment the action finished (no
+tolerance — on clock skew it fails safe), and consecutive counted samples must come from distinct
+scrapes. Polling is bounded (`4 × VERIFICATION_SAMPLES` polls, `VERIFICATION_INTERVAL_SECONDS` apart);
+timeouts escalate. Live evidence: with a 10 s scrape interval verification took ~18 s.

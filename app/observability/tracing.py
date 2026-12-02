@@ -1,11 +1,13 @@
 """LangSmith trace correlation and safe observability metadata."""
 
+import os
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from app.config import Settings, get_settings
+from app.config import Settings, get_settings, is_placeholder_secret
 
 
 def utc_now() -> datetime:
@@ -33,6 +35,45 @@ class TraceContext(BaseModel):
     metadata: dict[str, str | int | bool] = Field(default_factory=dict)
 
 
+def is_langsmith_configured(settings: Settings) -> bool:
+    """Return True only when tracing is enabled and a real (non-placeholder) key is present."""
+    return settings.LANGCHAIN_TRACING_V2 and not is_placeholder_secret(
+        settings.LANGCHAIN_API_KEY.get_secret_value()
+    )
+
+
+def configure_langsmith(settings: Settings | None = None) -> bool:
+    """Export LangSmith settings to the process environment so LangChain/LangGraph trace runs.
+
+    pydantic-settings does not populate ``os.environ``; without this the tracing flags never
+    reach the LangSmith client. Returns True when tracing was enabled.
+    """
+    cfg = settings or get_settings()
+    if not is_langsmith_configured(cfg):
+        os.environ["LANGCHAIN_TRACING_V2"] = "false"
+        os.environ["LANGSMITH_TRACING"] = "false"
+        return False
+    os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    os.environ["LANGSMITH_TRACING"] = "true"
+    os.environ["LANGCHAIN_API_KEY"] = cfg.LANGCHAIN_API_KEY.get_secret_value()
+    os.environ["LANGSMITH_API_KEY"] = cfg.LANGCHAIN_API_KEY.get_secret_value()
+    os.environ["LANGCHAIN_ENDPOINT"] = cfg.LANGCHAIN_ENDPOINT
+    os.environ["LANGSMITH_ENDPOINT"] = cfg.LANGCHAIN_ENDPOINT
+    os.environ["LANGCHAIN_PROJECT"] = cfg.LANGCHAIN_PROJECT
+    os.environ["LANGSMITH_PROJECT"] = cfg.LANGCHAIN_PROJECT
+    return True
+
+
+def runnable_config_for(ctx: TraceContext, thread_id: str) -> dict[str, Any]:
+    """Build a LangGraph RunnableConfig carrying correlation tags/metadata (no secrets)."""
+    return {
+        "run_name": "opspilot-investigation",
+        "tags": list(ctx.tags),
+        "metadata": {**ctx.metadata, "trace_id": ctx.trace_id},
+        "configurable": {"thread_id": thread_id},
+    }
+
+
 def create_trace_context(
     incident_id: str,
     alert_fingerprint: str,
@@ -42,12 +83,7 @@ def create_trace_context(
 ) -> TraceContext:
     """Build a safe, secret-free trace context correlated to an incident lifecycle."""
     cfg = settings or get_settings()
-    api_key_val = cfg.LANGCHAIN_API_KEY.get_secret_value()
-    is_configured = (
-        cfg.LANGCHAIN_TRACING_V2
-        and bool(api_key_val)
-        and api_key_val != "unconfigured"
-    )
+    is_configured = is_langsmith_configured(cfg)
     bound_steps = step_limit if step_limit is not None else cfg.GRAPH_MAX_STEPS
 
     return TraceContext(

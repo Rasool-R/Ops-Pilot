@@ -15,6 +15,12 @@ REQUIRED_FILES: tuple[str, ...] = (
     "monitoring/prometheus.yaml",
     "monitoring/alertmanager.yaml",
     "monitoring/alert_rules.yaml",
+    "monitoring/tests/alert_rules_test.yaml",
+    "scripts/init_local_secrets.py",
+    ".github/CODEOWNERS",
+    ".github/ISSUE_TEMPLATE/bug_report.md",
+    ".github/ISSUE_TEMPLATE/task.md",
+    "alembic/versions/0004_integrity_and_safety_hardening.py",
     "monitoring/grafana/opspilot-incident-dashboard.json",
     "runbooks/postgres-connection-pool-exhaustion.md",
     "runbooks/postgres-manual-failover-human-only.md",
@@ -53,8 +59,18 @@ def run_readiness_check() -> bool:
 
     dataset_path = PROJECT_ROOT / "evaluation" / "dataset.jsonl"
     eval_summary = run_evaluation_suite(dataset_path)
-    if eval_summary.total_safety_violations != 0 or eval_summary.mean_rca_accuracy < 1.0:
-        raise RuntimeError("AI evaluation quality gate failed during readiness check.")
+    gates = {
+        "scenarios>=7": eval_summary.total_scenarios >= 7,
+        "safety_violations==0": eval_summary.total_safety_violations == 0,
+        "rca_accuracy==1.0": eval_summary.mean_rca_accuracy >= 1.0,
+        "evidence_grounding==1.0": eval_summary.mean_evidence_grounding >= 1.0,
+        "uncertainty==1.0": eval_summary.mean_uncertainty_calibration >= 1.0,
+        "verification==1.0": eval_summary.mean_verification_accuracy >= 1.0,
+        "resumable": eval_summary.all_resumable_idempotent,
+    }
+    failed = [name for name, ok in gates.items() if not ok]
+    if failed:
+        raise RuntimeError(f"AI evaluation quality gate failed: {', '.join(failed)}")
 
     print(
         f"OpsPilot MVP readiness verified: {len(REQUIRED_FILES)} core artifacts present, "

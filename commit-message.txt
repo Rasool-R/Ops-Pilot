@@ -1,0 +1,59 @@
+fix: remediate review findings (real LangGraph, safe remediation, authenticated API, working alert pipeline)
+
+AI / agent
+- Use a real LangGraph StateGraph with checkpointing and resume; add langgraph,
+  langchain-core, langchain-openai and langsmith as dependencies.
+- Derive hypotheses from observed evidence and service topology instead of
+  hard-coding the injected fault; report INCONCLUSIVE without a recommendation
+  when evidence is missing or partial; implement real bounded retries.
+- Wire LangChain ChatOpenAI behind citation guardrails (key, base URL and
+  temperature honored); export LangSmith env only with a real key.
+
+Remediation safety
+- A dry run or unchanged system can no longer resolve an incident.
+- Approvals are immutable, row-locked and bound to proposal parameters; the
+  global dry-run switch cannot be bypassed per request.
+- Commit the EXECUTING record before the side effect; bounded retries.
+- Parse and evaluate preconditions against fresh telemetry before execution.
+- Verify recovery with fresh, distinct samples taken after the action finished
+  (no tolerance); missing or stale data escalates and is never read as healthy.
+- Re-investigation no longer regresses approval or lifecycle state.
+
+API / security (BREAKING)
+- Bearer-token authn with viewer/operator/approver roles, fail-closed.
+- Approver identity comes from the credential; request bodies reject unknown
+  fields (approver_id and execution parameters removed).
+- Webhook returns 202, authenticates with Authorization: Bearer, fail-closed,
+  and investigates in the background; simulator admin endpoints authenticated.
+- One active incident per service (partial unique index) with race-safe ingest.
+
+Telemetry / monitoring
+- Add a Prometheus adapter using raw samples with real scrape timestamps;
+  missing series are NO_DATA instead of 0.0; USE_MOCK_TELEMETRY and
+  REMEDIATION_EXECUTOR now select real backends.
+- Fix the alert rule file path (.yml vs .yaml) and the pool-saturation
+  expression (bare `and` never fired); add promtool unit tests.
+- Add /metrics; handle zero-time endsAt; apply resolved notifications even
+  after the incident is resolved.
+
+Database
+- Migration 0004: JSONB, CHECK constraints, append-only audit_events (ORM guard
+  and triggers), FK RESTRICT, verification uniqueness, proposal parameters.
+- Readiness now verifies the schema is at the Alembic head.
+
+Infrastructure / CI
+- Image ships alembic and runbooks; compose runs a migrate service, requires
+  secrets, and hardens containers; add scripts/init_local_secrets.py.
+- CI: quality, monitoring, postgres, security and container jobs.
+- Evaluation: 7 scenarios, action-type and injection checks, production
+  verification function.
+- Rewrite docs with verification evidence and add ADR 0003/0004.
+
+Verification: 132 tests (sqlite) + 5 PostgreSQL 16 tests passing; ruff and mypy
+clean; full alert-to-resolution flow run against real Prometheus,
+Alertmanager, PostgreSQL, the simulator and the app. NOT run: docker build and
+compose up, GitHub Actions, live LLM or LangSmith.
+
+Normalizes line endings to LF (.gitattributes), so the diff is large.
+
+- Add scripts/demo_walkthrough.ps1 (Windows PowerShell end-to-end demo).

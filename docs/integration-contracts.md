@@ -1,55 +1,53 @@
-# OpsPilot — Shared Integration Contracts
+# Shared integration contracts
 
-All cross-component interfaces must be strictly typed, bounded, validated, and versioned.
+All endpoints are under `/api/v1`. Auth: `Authorization: Bearer <token>` (see security.md).
+Request bodies reject unknown fields (`422`).
 
-## 1. Alert Ingestion & Incident State Contract
+| Method & path | Role | Success | Notes |
+|---|---|---|---|
+| `GET /health` | – | 200 | liveness |
+| `GET /health/ready` | – | 200 / **503** | DB reachable **and** schema at Alembic head |
+| `GET /metrics` (root path) | – | 200 | Prometheus text, internal network |
+| `POST /alerts/webhook` | webhook secret | **202** | Alertmanager v4; persists + correlates; investigations run in background |
+| `POST /incidents/ingest` | operator | 201 | normalized alert; investigates synchronously (manual/demo path) |
+| `GET /incidents`, `/{id}`, `/{id}/lifecycle`, `/{id}/report`, `/{id}/ui` | viewer+ | 200 | UI is escaped HTML |
+| `POST /incidents/{id}/investigate` | operator | 200 | idempotent; resumes FAILED runs |
+| `POST /approvals/proposals/{id}/decide` | approver | 200 | body: `decision` (APPROVED/REJECTED), `reason` (3–500), `expiry_minutes?`; approver = credential |
+| `POST /approvals/proposals/{id}/execute` | operator | 200 | body: `dry_run?` only |
 
-### 1.1 Alert Payload (Normalized Input)
-- `alert_fingerprint` (str, required): Deterministic hash identifying the alert class and target.
-- `service_id` (enum, required): One of `frontend`, `api-gateway`, `order-service`, `payment-service`, `inventory-service`, `postgres`.
-- `severity` (enum, required): `CRITICAL` | `HIGH` | `WARNING` | `INFO`.
-- `StartsAt` (UTC datetime, required) and `EndsAt` (UTC datetime, optional).
-- `labels` (dict[str, str], bounded) and `annotations` (dict[str, str], bounded).
+## Webhook response (202)
+`{firing_processed, resolved_processed, stale_skipped, incidents_created, incident_ids[], investigations_scheduled}`.
+Alertmanager `endsAt=0001-01-01` on firing alerts is treated as "not ended". Resolved
+notifications set `ends_at_utc` on matching alerts **even if the incident is already RESOLVED**; they
+never resolve an incident by themselves (only verified remediation or a human does).
 
-### 1.2 Distinct Incident State Machines
-Do not merge lifecycle states into a single generic status field:
-1. `incident_status`: `OPEN` | `INVESTIGATING` | `MITIGATING` | `RESOLVED` | `CLOSED`
-2. `investigation_status`: `PENDING` | `RUNNING` | `COMPLETED` | `INCONCLUSIVE` | `FAILED`
-3. `approval_status`: `NOT_REQUIRED` | `PENDING_APPROVAL` | `APPROVED` | `REJECTED` | `EXPIRED`
-4. `remediation_execution_status`: `NOT_STARTED` | `EXECUTING` | `SUCCEEDED` | `FAILED` | `ROLLED_BACK`
-5. `recovery_verification_status`: `PENDING` | `VERIFYING` | `VERIFIED_RECOVERED` | `VERIFICATION_FAILED` | `ESCALATED`
+## Error contract
+| Status | Meaning |
+|---|---|
+| 401 | missing/invalid credentials |
+| 403 | wrong role, or `{"detail":{"violation_code":…,"message":…}}` for policy/approval/precondition blocks |
+| 404 | unknown incident/proposal |
+| 409 | `{"detail":{"conflict_code":…}}`: `DECISION_ALREADY_RECORDED`, `INCIDENT_NOT_ACTIVE`, `EXECUTION_INDETERMINATE`, `EXECUTION_ALREADY_CLAIMED` |
+| 422 | validation, unknown field, unknown service id |
+| 503 | authentication not configured (fail-closed) |
 
-## 2. Bounded Telemetry Tool Contract
+`violation_code` values: `APPROVAL_REQUIRED`, `APPROVAL_EXPIRED`, `SELF_AUTHORIZATION_FORBIDDEN`,
+`LIVE_EXECUTION_DISABLED`, `PRECONDITION_NOT_MET`, `PRECONDITION_UNVERIFIABLE`,
+`MAX_EXECUTION_ATTEMPTS`, `INCIDENT_NOT_ACTIVE`, plus policy codes (`UNALLOWLISTED_ACTION_TYPE`,
+`TARGET_NOT_PERMITTED_FOR_ACTION`, `INVALID_ACTION_PARAMETERS`, `UNEVALUABLE_PRECONDITION`, …).
 
-Raw LLM-generated PromQL or arbitrary log queries are strictly prohibited.
+## Execute response
+`{execution_id, execution_status, dry_run, verification_status, recovered, verification_summary, …}`.
+A dry run returns `DRY_RUN_COMPLETED` / `NOT_ATTEMPTED` / `recovered=false` and leaves the incident
+unchanged. A live run returns `recovered=true` only when ≥ `VERIFICATION_SAMPLES` fresh, distinct,
+healthy samples were observed after the action finished.
 
-### 2.1 Telemetry Query Input
-- `service_id` (enum): Allowed target service identifier.
-- `metric_name` (enum): Pre-approved metric key (e.g., `http_requests_5xx_rate`, `http_request_latency_p95`, `pg_stat_activity_active_connections`, `pg_pool_wait_time_ms`).
-- `start_time_utc` (datetime) and `end_time_utc` (datetime): Maximum window 60 minutes per call.
-- `step_seconds` (int): Minimum 15 seconds.
-- `limit` (int): Maximum 100 data points per response.
+## Remediation action contract (persisted on the proposal)
+`action_id`(=proposal id), `incident_id`, `action_type` (allowlisted), `parameters` (fixed at proposal
+time), `target_service`, `risk_level`, `preconditions` (grammar below), `requested_by`,
+`approval_status`, `idempotency_key`.
+Precondition grammar: `metric:<metric>@<service><op><number>` (`>= <= > <`) or `approval:active`.
 
-### 2.2 Telemetry Query Output
-- `source` (str): `prometheus` | `log_backend` | `mock`
-- `service_id` (str)
-- `metric_name` (str)
-- `unit` (str): e.g., `req/s`, `ms`, `connections`, `ratio`
-- `collected_at_utc` (datetime)
-- `truncated` (bool)
-- `series` (list[DataPoint]): Bounded to `TELEMETRY_MAX_PAYLOAD_BYTES`.
-- `error` (StructuredTelemetryError | None): `error_code`, `message`, `retryable`.
-
-## 3. Remediation & Authorization Contract
-
-### 3.1 Remediation Action Proposal Schema
-- `action_id` (UUID)
-- `incident_id` (UUID)
-- `action_type` (enum): Allowlisted catalog item (e.g., `reset_db_connection_pool`, `restart_service_container`).
-- `target` (str): Validated target service identifier.
-- `parameters` (dict): Validated against action-specific Pydantic schema.
-- `risk_level` (enum): `LOW` | `MEDIUM` | `HIGH` | `CRITICAL`
-- `preconditions` (list[str]): Verifiable system state checks.
-- `requested_by` (str)
-- `approval_status` (enum)
-- `idempotency_key` (str, unique)
+## Alert rule contract
+Labels `service_id` (required, one of the known services), `severity`, optional `component`.
+Annotations `summary` (≥ 3 chars). All symptoms of one fault carry the same `service_id`.

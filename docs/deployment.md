@@ -1,39 +1,46 @@
-# OpsPilot — Deployment, Backup/Restore, and Operational Runbook
+# Deployment and operations
 
-## 1. Reproducible Local Setup
-1. Copy `.env.example` to `.env` and set non-production local passwords.
-2. Start all services with health checks and resource limits:
-   ```bash
-   docker compose up --build -d
-   ```
-3. Apply Alembic migrations:
-
-    ```bash
-    alembic upgrade head
-    ```
-4. Verify service readiness:
-
-    ```bash
-    curl [http://127.0.0.1:8000/api/v1/health/ready](http://127.0.0.1:8000/api/v1/health/ready)
-    ```
-## 2. PostgreSQL Backup and Restore Procedure
-### 2.1 Infrastructure Backup
+## Local / disposable stack
 ```bash
-docker exec -t opspilot-postgres pg_dump -U opspilot_user -d opspilot_db -F c -f /tmp/opspilot_backup.dump
-docker cp opspilot-postgres:/tmp/opspilot_backup.dump ./opspilot_backup.dump
+python scripts/init_local_secrets.py        # .env + .secrets/webhook_token (random, mode 0600 / 0644)
+docker compose up --build -d
+docker compose ps
+curl -s http://127.0.0.1:8000/api/v1/health/ready
 ```
+Start-up order: `postgres` (healthy) → `migrate` (`alembic upgrade head`, must succeed) →
+`ecomm-simulator` (healthy) → `prometheus`, `alertmanager`, `opspilot-app`.
+`/health/ready` is `503` until the schema is at the Alembic head, so a running container does not
+imply a correct schema.
 
-### 2.2 Infrastructure Restore
+Defaults: real Prometheus telemetry (`USE_MOCK_TELEMETRY=false`), simulator executor,
+`REMEDIATION_DRY_RUN_ONLY=true`. Set `REMEDIATION_DRY_RUN_ONLY=false` in `.env` **and** restart to
+allow live remediation against the simulator.
+
+## Migrations
 ```bash
-docker cp ./opspilot_backup.dump opspilot-postgres:/tmp/opspilot_backup.dump
-docker exec -t opspilot-postgres pg_restore -U opspilot_user -d opspilot_db --clean --if-exists /tmp/opspilot_backup.dump
+docker compose run --rm migrate alembic upgrade head      # or: alembic upgrade head (host)
+docker compose run --rm migrate alembic current
 ```
+Rollback: `alembic downgrade 0003_remediation_schema` (tested). Take a backup first.
 
-### 2.3 Application Data Consistency Validation
-Container startup or pg_restore completion does not prove application schema correctness. Developer A must verify:
+## Backup and restore (drilled on PostgreSQL 16)
+```bash
+# backup (custom format, consistent snapshot)
+docker compose exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > opspilot_$(date +%F).dump
 
-1. Current Alembic revision matches head: `alembic current`
+# restore into a NEW database and verify
+docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" opspilot_restore'
+docker compose exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d opspilot_restore --no-owner' < opspilot_2026-11-22.dump
+docker compose exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d opspilot_restore -tAc "select version_num from alembic_version"'
+```
+Drill result (2026-11-22): 1 incident and 3 audit events restored, `alembic_version =
+0004_integrity_hardening`, the append-only trigger was present and blocked `DELETE`. Backup
+scheduling/off-site copies are **not** automated here; run the drill on your real target before
+relying on it.
 
-2. Readiness probe passes: `GET /api/v1/health/ready` returns `200 OK`
-
-3. Repository integrity tests pass: `pytest tests/database -v`
+## Operations
+- Logs: `docker compose logs -f opspilot-app` (JSON, secrets redacted).
+- Metrics: `http://127.0.0.1:8000/metrics` (scraped by Prometheus job `opspilot-app`).
+- Rotate secrets: `python scripts/init_local_secrets.py --force`, then `docker compose up -d --force-recreate`.
+- Production: terminate TLS in front of the API, set `APP_ENV=production`, supply secrets from a
+  secret manager, use a durable LangGraph checkpointer, pin image digests (see security.md gaps).

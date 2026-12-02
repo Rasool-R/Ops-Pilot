@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app import __version__
 from app.config import Settings, get_settings
-from app.db.session import check_db_connectivity, get_db
+from app.db.session import check_db_connectivity, check_schema_current, get_db
 
 router = APIRouter(tags=["health"])
 
@@ -26,10 +26,11 @@ class LivenessResponse(BaseModel):
 
 
 class ReadinessResponse(BaseModel):
-    """Schema for application and database readiness response."""
+    """Schema for application, database and schema readiness response."""
 
     status: Literal["ready", "degraded"]
     database: str
+    schema_status: str
     use_mock_telemetry: bool
     remediation_dry_run_only: bool
 
@@ -51,21 +52,15 @@ def health_readiness(
     db: DbSessionDep,
     settings: SettingsDep,
 ) -> ReadinessResponse:
-    """Verify that the application can communicate with PostgreSQL."""
+    """Verify PostgreSQL connectivity AND that migrations are applied (schema at head)."""
     db_ok, db_detail = check_db_connectivity(db)
-    if not db_ok:
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return ReadinessResponse(
-            status="degraded",
-            database=db_detail,
-            use_mock_telemetry=settings.USE_MOCK_TELEMETRY,
-            remediation_dry_run_only=settings.REMEDIATION_DRY_RUN_ONLY,
-        )
-
-    response.status_code = status.HTTP_200_OK
+    schema_ok, schema_detail = check_schema_current(db) if db_ok else (False, "not_checked")
+    ready = db_ok and schema_ok
+    response.status_code = status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE
     return ReadinessResponse(
-        status="ready",
-        database="ok",
+        status="ready" if ready else "degraded",
+        database="ok" if db_ok else db_detail,
+        schema_status=schema_detail,
         use_mock_telemetry=settings.USE_MOCK_TELEMETRY,
         remediation_dry_run_only=settings.REMEDIATION_DRY_RUN_ONLY,
     )

@@ -1,54 +1,56 @@
-# OpsPilot — System Architecture
+# OpsPilot — Architecture
 
-## 1. End-to-End Product Flow
-```text
-Alert source
-  → Validation & normalization
-  → Idempotent incident persistence (PostgreSQL)
-  → LangGraph investigation workflow
-  → Bounded telemetry tools (Prometheus / Logs / Traces / Mocks)
-  → Evidence records, hypotheses & targeted diagnostics
-  → Root-Cause Analysis (RCA) assessment
-  → Predefined remediation proposal
-  → Independent deterministic policy check
-  → Human approval (when required)
-  → Restricted execution in disposable environment
-  → Fresh-telemetry recovery verification
-  → Structured incident report & immutable audit history
+## 1. Components and trust boundaries
 ```
+Prometheus ──alerts──> Alertmanager ──POST /alerts/webhook (Bearer)──> FastAPI (opspilot-app)
+     ^                                                                    │ persist + correlate (sync, fast)
+     │ scrape                                                             │ BackgroundTask
+ecomm-simulator <── HTTP admin (Bearer) ── remediation executor <──────── LangGraph investigation
+     │  /metrics, /telemetry/logs                                         │ bounded tools (metrics, logs, runbooks)
+     └──────────────> Prometheus adapter / log adapter ──────────────────>│
+                                                                          v
+                                                                    PostgreSQL (JSONB, constraints, audit)
+Humans (viewer / operator / approver) ──Bearer──> REST API + HTML report
+```
+- **Untrusted inputs:** alert payloads, log lines, runbook text, LLM output. Logs are sanitized
+  (credential redaction + injection neutralization) before they become facts; LLM output is discarded
+  unless it cites supporting fact ids.
+- **Trusted decisions:** deterministic policy, live preconditions, authenticated human approval.
 
-## 2. Epistemic Boundaries in Agent Reasoning
-Every investigation step and incident report must strictly separate:
+## 2. Layering
+`api` (HTTP, auth) → `services` (use cases, transactions) → `agents` (LangGraph) / `tools` / `policies`
+→ `integrations` (telemetry, Alertmanager) → `db` (models, repository, session).
+The persistence layer only sees the *shape* of the final investigation state (`TYPE_CHECKING` import).
 
-1. **Observed Facts**: Verifiable data points returned by bounded telemetry tools with timestamps and source metadata.
+## 3. State machines (all persisted, all `CHECK`-constrained)
+| Machine | Values |
+|---|---|
+| incident | OPEN → INVESTIGATING → MITIGATING → RESOLVED → CLOSED |
+| investigation | PENDING, RUNNING, COMPLETED, INCONCLUSIVE, FAILED |
+| approval | NOT_REQUIRED, PENDING_APPROVAL, APPROVED, REJECTED, EXPIRED |
+| remediation execution | NOT_STARTED, EXECUTING, DRY_RUN_COMPLETED, SUCCEEDED, FAILED, ROLLED_BACK |
+| recovery verification | PENDING, NOT_ATTEMPTED, VERIFYING, VERIFIED_RECOVERED, VERIFICATION_FAILED, ESCALATED |
 
-2. **Hypotheses / Inferences**: Candidate explanations linking observed facts, annotated with confidence and supporting/contradicting evidence IDs.
+Only `VERIFIED_RECOVERED` from a **live, successful** execution moves an incident to `RESOLVED`.
+Re-running an investigation never regresses incident or approval state.
 
-3. **Recommendations / Actions**: Proposed diagnostic steps or allowlisted remediation actions.
+## 4. Correlation rule
+At most **one active incident per service** (partial unique index). Alerts for the same service
+(any fingerprint) attach to it; concurrent requests that race to create it lose gracefully.
+Alert rules attribute all symptoms of one fault to the user-facing service (`order-service`) and
+record the saturated resource in a `component` label. Alertmanager groups by `service_id`.
 
-4. **Unknowns & Uncertainty**: Missing signals, failed tool calls, or ambiguous patterns. When evidence is insufficient, the agent must report uncertainty and propose a bounded next diagnostic rather than guessing.
+## 5. Asynchrony
+The webhook persists and correlates, returns `202`, and runs investigations as background jobs
+(own DB session). An atomic `UPDATE … WHERE status != RUNNING` claim prevents duplicate runs; a stale
+`RUNNING` claim (> 10 min) can be reclaimed. A failed run records its LangGraph checkpoint thread id
+in the audit log and is resumed from the last good node on the next attempt.
 
-## 3. Data Architecture & Source-of-Truth Boundaries (Owned by Developer A)
-OpsPilot maintains strict separation between five data categories:
-
-1. **Business & Lifecycle Data (PostgreSQL Relational Tables — Source of Truth)**:
-incidents, alerts, evidence_records, hypotheses, diagnostic_runs, remediation_proposals, approval_decisions, action_executions, verification_results, incident_reports.
-
-2. **Audit History (audit_events Append-Only Table — Source of Truth for Compliance)**:
-Immutable records of state transitions, policy decisions, approvals, and action executions.
-
-3. **LangGraph Checkpoints (Execution State Only)**:
-Used strictly to pause and resume interrupted graph workflows. Checkpoints are never the primary record of business state, and resuming a checkpoint must check business-table idempotency keys so remediation actions are never duplicated.
-
-4. **Temporary Diagnostic Data**:
-Transient in-memory or bounded scratchpad state during a single node execution.
-
-5. **External Telemetry References**:
-Raw high-volume metrics, logs, and traces remain in Prometheus/log backends. PostgreSQL stores only bounded summaries, time windows, and source references.
-
-## 4. Security & Remediation Guardrails
-- No unrestricted shell, arbitrary Python execution, raw SQL writes, or raw LLM-generated PromQL queries are exposed to the agent.
-
-- The LLM only proposes actions from a predefined catalog; an independent deterministic policy engine validates targets, parameters, preconditions, approval status/expiry, and idempotency keys immediately prior to execution.
-
-- Telemetry outputs and runbook snippets are treated as untrusted data and sanitized against prompt injection.
+## 6. Remediation execution sequence
+1. `decide` (approver): row-locked, only from `PENDING_APPROVAL`/`EXPIRED`; identity = credential.
+2. `execute` (operator): global dry-run switch → latest-attempt check → incident active →
+   authorization preflight (policy, approval, expiry, human approver) → **live preconditions**
+   against fresh telemetry → **commit `EXECUTING` row** → executor → record outcome →
+   verification (live success only) → incident transition.
+3. Retries: success/dry-run are idempotent; `EXECUTING` leftovers block with `409`
+   (`EXECUTION_INDETERMINATE`); failures retry up to 3 attempts; approval expiry requires re-approval.

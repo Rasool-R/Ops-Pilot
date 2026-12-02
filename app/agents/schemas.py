@@ -60,6 +60,7 @@ class DiagnosticStep(BaseModel):
     tool_name: Literal["query_service_metrics", "query_service_logs"]
     target_service: ServiceId
     rationale: str
+    metric_name: str | None = None
     executed: bool = False
     succeeded: bool = False
     error_code: str | None = None
@@ -73,6 +74,7 @@ class RemediationRecommendation(BaseModel):
     risk_level: RiskLevel
     rationale: str
     requires_human_approval: bool = True
+    parameters: dict[str, str | int | bool] = Field(default_factory=dict)
     preconditions: list[str] = Field(default_factory=list)
     cited_runbook_id: str | None = None
     cited_runbook_path: str | None = None

@@ -1,27 +1,40 @@
 # ==============================================================================
-# OpsPilot — Code Ownership Boundaries
-# Rasool: AI, Backend, PostgreSQL App Schema/Migrations/Tests
-# Mohammad: Docker, Monitoring, CI/CD, Infrastructure Operations
+# OpsPilot - Code Ownership Boundaries
+# Rasool:   AI, backend, PostgreSQL schema/migrations, application tests
+# Mohammad: Docker, monitoring, CI/CD, infrastructure operations
+# Later rules take precedence over earlier ones.
 # ==============================================================================
 
-# Shared Contracts & Architecture
-/docs/integration-contracts.md          @rasool @mohammad
-/docs/architecture.md                   @rasool @mohammad
-/docs/decisions/                        @rasool @mohammad
+# Default: both owners review anything not listed below
+*                                       @rasool @mohammad
 
-# AI, Backend, and PostgreSQL Application Engineering
+# Shared contracts, architecture, documentation
+/docs/                                  @rasool @mohammad
+/README.md                              @rasool @mohammad
+
+# AI, backend and PostgreSQL application engineering
 /app/                                   @rasool
 /alembic/                               @rasool
 /alembic.ini                            @rasool
 /evaluation/                            @rasool
+/runbooks/                              @rasool @mohammad
 /tests/unit/                            @rasool
 /tests/graph/                           @rasool
 /tests/database/                        @rasool
 
-# DevOps, SRE, Monitoring, and CI/CD Infrastructure
+# Application security and cross-cutting suites are reviewed by both owners
+/tests/security/                        @rasool @mohammad
+/tests/integration/                     @rasool @mohammad
+/tests/scenarios/                       @rasool @mohammad
+
+# The disposable simulator lives in /app but is operated by DevOps
+/app/simulator/                         @mohammad @rasool
+
+# DevOps, SRE, monitoring and CI/CD infrastructure
 /Dockerfile                             @mohammad
-/docker-compose.yml                     @mohammad
+/docker-compose.yaml                    @mohammad
 /.dockerignore                          @mohammad
-/.github/workflows/                     @mohammad
+/.env.example                           @mohammad @rasool
+/.github/                               @mohammad
 /monitoring/                            @mohammad
 /scripts/                               @mohammad

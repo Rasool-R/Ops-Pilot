@@ -8,6 +8,21 @@ from pydantic import BaseModel, Field
 from app.db.models import ServiceId
 
 DEFAULT_RUNBOOKS_DIR = Path(__file__).resolve().parents[2] / "runbooks"
+
+
+def resolve_runbooks_dir(configured: str | None = None) -> Path:
+    """Resolve the runbook directory: RUNBOOKS_DIR setting, ./runbooks, then the source tree."""
+    from app.config import get_settings
+
+    explicit = configured if configured is not None else get_settings().RUNBOOKS_DIR
+    candidates = [Path(explicit)] if explicit else []
+    candidates += [Path.cwd() / "runbooks", DEFAULT_RUNBOOKS_DIR]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0] if candidates else DEFAULT_RUNBOOKS_DIR
+
+
 MAX_SNIPPET_CHARS = 800
 
 _RUNBOOK_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -83,13 +98,9 @@ def retrieve_runbooks(
     top_k: int = 3,
 ) -> RunbookRetrievalResponse:
     """Search approved markdown runbooks with source attribution and gap disclosure."""
-    active_dir = runbooks_dir or DEFAULT_RUNBOOKS_DIR
+    active_dir = runbooks_dir or resolve_runbooks_dir()
     bounded_k = max(1, min(top_k, 5))
-    query_terms = {
-        tok.lower()
-        for tok in re.findall(r"[a-zA-Z0-9_\-]+", query)
-        if len(tok) >= 3
-    }
+    query_terms = {tok.lower() for tok in re.findall(r"[a-zA-Z0-9_\-]+", query) if len(tok) >= 3}
 
     if not active_dir.exists():
         return RunbookRetrievalResponse(
@@ -140,8 +151,7 @@ def retrieve_runbooks(
             matches=[],
             retrieval_gap_disclosed=True,
             gap_reason=(
-                f"No approved runbook matched service '{service_id.value}' "
-                f"and query '{query}'."
+                f"No approved runbook matched service '{service_id.value}' and query '{query}'."
             ),
         )
 

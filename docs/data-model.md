@@ -1,19 +1,40 @@
-# OpsPilot — PostgreSQL Data Model and Retention Policy
+# Data model
 
-## 1. Relational Entities & Idempotency Constraints
-1. `incidents`: Core lifecycle entity with 5 separate state machines (`incident_status`, `investigation_status`, `approval_status`, `remediation_execution_status`, `recovery_verification_status`).
-2. `alerts`: Linked to `incidents.id` (`ON DELETE CASCADE`), enforced by unique `idempotency_key`.
-3. `evidence_records`: Bounded telemetry observations enforced by `uq_evidence_incident_fact` (`incident_id`, `fact_id`).
-4. `hypotheses`: Candidate RCA hypotheses enforced by `uq_hypothesis_incident_hyp` (`incident_id`, `hypothesis_id`).
-5. `diagnostic_runs`: Executed bounded tool records enforced by `uq_diagnostic_incident_step` (`incident_id`, `step_id`).
-6. `remediation_proposals`: Allowlisted action proposals enforced by unique `idempotency_key`.
-7. `approval_decisions`: Human operator approval/rejection records with explicit `expires_at_utc`.
-8. `action_executions`: Executed remediation records enforced by unique `idempotency_key` and `rollback_plan`.
-9. `verification_results`: Post-remediation fresh-telemetry verification outcomes.
-10. `incident_reports`: Final structured JSON & summary RCA report (`unique` per `incident_id`).
-11. `audit_events`: Append-only compliance log for every state transition and policy check.
+PostgreSQL 16, SQLAlchemy 2 models in `app/db/models.py`, Alembic migrations `0001`→`0004`.
+JSON columns are `JSONB` on PostgreSQL (generic `JSON` on SQLite test databases).
 
-## 2. Source-of-Truth & Checkpoint Boundary
-- Relational PostgreSQL tables are the sole source of truth for business state and audit history.
-- LangGraph state/checkpoints are used strictly for workflow resumability and never replace relational records.
-- Raw high-volume logs and metric time series are never stored unbounded in PostgreSQL; only bounded summaries and source references are persisted.
+| Table | Purpose / key constraints |
+|---|---|
+| `incidents` | 5 independent status columns (`CHECK`), unique **partial** index: one active incident per service |
+| `alerts` | unique `idempotency_key`; `ends_at_utc` NULL while firing |
+| `evidence_records` | observed facts; unique per (incident, fact id) |
+| `hypotheses` | statuses, confidence, supporting/contradicting fact ids |
+| `diagnostic_runs` | executed diagnostic steps |
+| `incident_reports` | final RCA payload (one per incident) |
+| `remediation_proposals` | `parameters_json` (bound at proposal time), `requested_by`, `risk_level` (`CHECK`), unique idempotency key |
+| `approval_decisions` | human decisions with expiry; history only — effective decision enforced by the proposal row lock + state machine |
+| `action_executions` | unique `idempotency_key` (`exec-<proposal key>-<dry|live>-<attempt>`), `completed_at_utc` |
+| `verification_results` | unique per execution, `samples_evaluated` |
+| `audit_events` | append-only (ORM guard + DB triggers), FK `ON DELETE RESTRICT` |
+
+Migration `0004_integrity_hardening` is tested on PostgreSQL: `upgrade head`, `downgrade base`,
+`upgrade head`, **zero drift** between models and migrations (`compare_metadata`), append-only
+triggers, FK restriction, check and partial-unique constraints. It refuses to run (with an actionable
+message) if existing rows would violate the new unique index.
+
+## Idempotency
+Alert `idempotency_key`; proposal key; execution key per proposal/mode/attempt; verification per
+execution. Races are handled with savepoints + `IntegrityError` fallback (true multi-thread test on
+PostgreSQL: 8 concurrent alerts → exactly one incident).
+
+## Retention and deletion policy
+| Data | Retention | Notes |
+|---|---|---|
+| incidents, alerts, evidence, reports, proposals, approvals, executions, verifications, audit | **≥ 13 months** | needed for post-incident review and audit |
+| raw logs / raw telemetry | **not stored** | only sanitized, bounded facts are persisted |
+| Prometheus TSDB | 24 h (compose) | operational telemetry only |
+
+Deletion is a **manual, privileged procedure** executed by the database owner: export, then delete
+child rows in dependency order; deleting `audit_events` requires temporarily disabling the
+`trg_audit_events_*` triggers and must itself be recorded in the change log. Automated retention is
+not implemented. Backup/restore is documented and drilled in `deployment.md`.

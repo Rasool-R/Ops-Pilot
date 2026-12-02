@@ -169,9 +169,7 @@ class ReportService:
         if inc is None:
             raise ValueError(f"Incident '{incident_id}' not found")
 
-        evidence_sorted = sorted(
-            inc.evidence_records, key=lambda item: item.observed_at_utc
-        )
+        evidence_sorted = sorted(inc.evidence_records, key=lambda item: item.observed_at_utc)
         evidence_timeline = [
             EvidenceTimelineItem(
                 fact_id=ev.fact_id,
@@ -243,13 +241,9 @@ class ReportService:
                     output_message=ex.output_message,
                     rollback_plan=ex.rollback_plan,
                     executed_at_utc=ex.executed_at_utc,
-                    verification_status=(
-                        verif.verification_status if verif is not None else None
-                    ),
+                    verification_status=(verif.verification_status if verif is not None else None),
                     recovered=verif.recovered if verif is not None else None,
-                    observed_5xx_rate=(
-                        verif.observed_5xx_rate if verif is not None else None
-                    ),
+                    observed_5xx_rate=(verif.observed_5xx_rate if verif is not None else None),
                     observed_pool_wait_ms=(
                         verif.observed_pool_wait_ms if verif is not None else None
                     ),

@@ -8,6 +8,7 @@ Create Date: 2026-10-29 12:00:00.000000
 from collections.abc import Sequence
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0003_remediation_schema"
@@ -29,9 +30,7 @@ def upgrade() -> None:
         sa.Column("decided_at_utc", sa.DateTime(timezone=True), nullable=False),
         sa.Column("expires_at_utc", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["incident_id"], ["incidents.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(
-            ["proposal_id"], ["remediation_proposals.id"], ondelete="CASCADE"
-        ),
+        sa.ForeignKeyConstraint(["proposal_id"], ["remediation_proposals.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )
     op.create_index(
@@ -62,9 +61,7 @@ def upgrade() -> None:
         sa.Column("rollback_plan", sa.Text(), nullable=False),
         sa.Column("executed_at_utc", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["incident_id"], ["incidents.id"], ondelete="CASCADE"),
-        sa.ForeignKeyConstraint(
-            ["proposal_id"], ["remediation_proposals.id"], ondelete="CASCADE"
-        ),
+        sa.ForeignKeyConstraint(["proposal_id"], ["remediation_proposals.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("idempotency_key"),
     )
@@ -86,9 +83,7 @@ def upgrade() -> None:
         sa.Column("observed_pool_wait_ms", sa.Float(), nullable=True),
         sa.Column("summary", sa.Text(), nullable=False),
         sa.Column("verified_at_utc", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["execution_id"], ["action_executions.id"], ondelete="CASCADE"
-        ),
+        sa.ForeignKeyConstraint(["execution_id"], ["action_executions.id"], ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["incident_id"], ["incidents.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
     )

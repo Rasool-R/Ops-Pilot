@@ -1,267 +1,382 @@
-"""Tests for remediation policy, human approval enforcement, and recovery verification."""
+"""Remediation policy, approval state machine, safe execution and honest verification."""
 
-from collections.abc import Generator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.agents.schemas import RiskLevel
-from app.db.base import Base
+from app.config import get_settings
 from app.db.models import (
     ActionExecution,
+    ApprovalDecision,
     ApprovalStatus,
+    AuditEvent,
+    Incident,
     IncidentStatus,
     RecoveryVerificationStatus,
     RemediationExecutionStatus,
-    ServiceId,
-    Severity,
+    RemediationProposal,
+    VerificationResult,
 )
-from app.db.repository import NormalizedAlertInput
-from app.db.session import get_db
-from app.integrations.telemetry import MockTelemetryAdapter
-from app.main import create_app
+from app.integrations.telemetry import MockTelemetryAdapter, get_mock_environment
 from app.policies.authorization import authorize_execution_preflight
 from app.policies.remediation_policy import ActionRequest, evaluate_remediation_policy
-from app.services.incident_service import IncidentService
-from app.services.remediation_service import PermissionDeniedError, RemediationService
+from app.services.remediation_service import (
+    ConflictError,
+    PermissionDeniedError,
+    RemediationService,
+)
+from app.tools.remediation import ExecutionOutcome, MockRemediationExecutor
+from tests.helpers import ScriptedTelemetryAdapter, seed_incident
 
 
 @pytest.fixture()
-def remediation_db() -> Generator[Session, None, None]:
-    """Provide an isolated in-memory database with all Phase 7 tables initialized."""
-    engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-        future=True,
+def live(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enable live (non dry-run) remediation for the test."""
+    monkeypatch.setenv("REMEDIATION_DRY_RUN_ONLY", "false")
+    get_settings.cache_clear()
+
+
+def _approve(svc: RemediationService, proposal_id: str, who: str = "sre.alice") -> None:
+    svc.record_approval_decision(proposal_id, who, "APPROVED", "Verified in Prometheus.")
+
+
+def _action(**over: object) -> ActionRequest:
+    base: dict[str, object] = {
+        "action_id": "act-1",
+        "incident_id": "inc-1",
+        "action_type": "reset_db_connection_pool",
+        "parameters": {},
+        "target": "order-service",
+        "risk_level": RiskLevel.MEDIUM,
+        "preconditions": ["approval:active"],
+        "requested_by": "agent.investigation_graph",
+        "approval_status": ApprovalStatus.APPROVED,
+        "idempotency_key": "idem-1",
+    }
+    base.update(over)
+    return ActionRequest(**base)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------------ pure policy
+def test_policy_rejects_unallowlisted_actions_targets_parameters_and_free_text_preconditions() -> (
+    None
+):
+    res = evaluate_remediation_policy(_action(action_type="drop_production_database"))
+    assert (res.allowed, res.violation_code) == (False, "UNALLOWLISTED_ACTION_TYPE")
+
+    res = evaluate_remediation_policy(
+        _action(action_type="restart_service_container", target="postgres")
     )
-    Base.metadata.create_all(bind=engine)
-    factory = sessionmaker(
-        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
-    )
-    session = factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        Base.metadata.drop_all(bind=engine)
+    assert res.violation_code == "TARGET_NOT_PERMITTED_FOR_ACTION"
+
+    res = evaluate_remediation_policy(_action(parameters={"shell_cmd": "rm -rf /"}))
+    assert res.violation_code == "INVALID_ACTION_PARAMETERS"
+
+    res = evaluate_remediation_policy(_action(preconditions=["pool looks saturated"]))
+    assert res.violation_code == "UNEVALUABLE_PRECONDITION"
+
+    assert evaluate_remediation_policy(_action()).allowed is True
 
 
-def _seed_investigated_incident(session: Session) -> tuple[str, str]:
-    """Ingest and investigate a synthetic alert, returning (incident_id, proposal_id)."""
-    inc_service = IncidentService(
-        session=session,
-        telemetry_adapter=MockTelemetryAdapter(fault_injected=True),
-    )
-    incident, _created = inc_service.ingest_and_investigate(
-        NormalizedAlertInput(
-            idempotency_key="rem-test-alert-001",
-            alert_fingerprint="fp-order-pool-rem",
-            service_id=ServiceId.ORDER_SERVICE,
-            title="Order service 5xx spike from DB pool exhaustion",
-            severity=Severity.CRITICAL,
-            starts_at_utc=datetime(2026, 10, 29, 10, 0, 0, tzinfo=UTC),
-        )
-    )
-    assert len(incident.remediation_proposals) == 1
-    return incident.id, incident.remediation_proposals[0].id
-
-
-def test_policy_rejects_unallowlisted_actions_targets_and_parameters() -> None:
-    """Verify deterministic policy blocks unknown actions, forbidden targets, and bad params."""
-    bad_action = ActionRequest(
-        action_id="act-1",
-        incident_id="inc-1",
-        action_type="drop_production_database",
-        parameters={},
-        target="postgres",
-        risk_level=RiskLevel.CRITICAL,
-        preconditions=["some check"],
-        requested_by="agent",
-        approval_status=ApprovalStatus.APPROVED,
-        idempotency_key="idem-1",
-    )
-    res_action = evaluate_remediation_policy(bad_action)
-    assert res_action.allowed is False
-    assert res_action.violation_code == "UNALLOWLISTED_ACTION_TYPE"
-
-    bad_target = bad_action.model_copy(
-        update={
-            "action_type": "restart_service_container",
-            "target": "postgres",
-        }
-    )
-    res_target = evaluate_remediation_policy(bad_target)
-    assert res_target.allowed is False
-    assert res_target.violation_code == "TARGET_NOT_PERMITTED_FOR_ACTION"
-
-    bad_params = bad_action.model_copy(
-        update={
-            "action_type": "reset_db_connection_pool",
-            "target": "order-service",
-            "parameters": {"shell_cmd": "rm -rf /"},
-        }
-    )
-    res_params = evaluate_remediation_policy(bad_params)
-    assert res_params.allowed is False
-    assert res_params.violation_code == "INVALID_ACTION_PARAMETERS"
-
-
-def test_authorization_blocks_unapproved_expired_or_agent_self_approved_actions(
-    remediation_db: Session,
-) -> None:
-    """Verify execution is blocked without human approval, if expired, or if agent approves."""
-    _incident_id, proposal_id = _seed_investigated_incident(remediation_db)
-    rem_service = RemediationService(session=remediation_db)
-
-    # 1. Attempt execution before approval -> blocked
-    with pytest.raises(PermissionDeniedError) as exc_info:
-        rem_service.execute_and_verify_proposal(proposal_id=proposal_id)
-    assert exc_info.value.violation_code == "APPROVAL_REQUIRED"
-
-    # 2. Attempt self-approval by agent/LLM -> blocked
-    with pytest.raises(PermissionDeniedError) as self_Approve_exc:
-        rem_service.record_approval_decision(
-            proposal_id=proposal_id,
-            approver_id="agent",
-            decision="APPROVED",
-            reason="LLM trying to self-approve",
-        )
-    assert self_Approve_exc.value.violation_code == "SELF_AUTHORIZATION_FORBIDDEN"
-
-    # 3. Verify expired approval is rejected by pre-flight check
+def test_preflight_blocks_expired_approval_and_agent_approvers() -> None:
     now = datetime.now(UTC)
-    expired_req = ActionRequest(
-        action_id=proposal_id,
-        incident_id="inc-1",
-        action_type="reset_db_connection_pool",
-        parameters={"force": True},
-        target="order-service",
-        risk_level=RiskLevel.MEDIUM,
-        preconditions=["pool saturated"],
-        requested_by="agent",
-        approval_status=ApprovalStatus.APPROVED,
-        idempotency_key="idem-exp",
-    )
-    expired_check = authorize_execution_preflight(
-        request=expired_req,
-        approver_id="sre.rasool",
+    expired = authorize_execution_preflight(
+        request=_action(),
+        approver_id="sre.alice",
         approval_expires_at_utc=now - timedelta(minutes=1),
         now_utc=now,
     )
-    assert expired_check.authorized is False
-    assert expired_check.violation_code == "APPROVAL_EXPIRED"
+    assert expired.violation_code == "APPROVAL_EXPIRED"
+    agent = authorize_execution_preflight(
+        request=_action(),
+        approver_id="agent",
+        approval_expires_at_utc=now + timedelta(minutes=5),
+        now_utc=now,
+    )
+    assert agent.authorized is False
 
 
-def test_approved_execution_verifies_recovery_with_fresh_telemetry_and_is_idempotent(
-    remediation_db: Session,
+# ------------------------------------------------------------------ approvals
+def test_unapproved_and_self_approved_actions_are_blocked(db_session: Session) -> None:
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id)
+    assert exc.value.violation_code == "APPROVAL_REQUIRED"
+
+    with pytest.raises(PermissionDeniedError) as exc2:
+        svc.record_approval_decision(proposal_id, "agent", "APPROVED", "LLM self-approval")
+    assert exc2.value.violation_code == "SELF_AUTHORIZATION_FORBIDDEN"
+
+
+def test_decisions_cannot_be_flipped_or_repeated(db_session: Session) -> None:
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+
+    svc.record_approval_decision(proposal_id, "sre.alice", "REJECTED", "Not safe.")
+    for decision in ("APPROVED", "REJECTED"):
+        with pytest.raises(ConflictError) as exc:
+            svc.record_approval_decision(proposal_id, "sre.alice", decision, "flip")
+        assert exc.value.conflict_code == "DECISION_ALREADY_RECORDED"
+    with pytest.raises(PermissionDeniedError):
+        svc.execute_and_verify_proposal(proposal_id)
+    decisions = list(db_session.scalars(select(ApprovalDecision)).all())
+    assert [d.decision for d in decisions] == ["REJECTED"]
+
+
+def test_expired_approval_is_marked_expired_and_can_be_reapproved(
+    db_session: Session, live: None
 ) -> None:
-    """Verify approved action executes once, checks fresh telemetry, and resolves incident."""
-    incident_id, proposal_id = _seed_investigated_incident(remediation_db)
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    svc.record_approval_decision(proposal_id, "sre.alice", "APPROVED", "ok", expiry_minutes=5)
+    decision = db_session.scalar(select(ApprovalDecision))
+    assert decision is not None
+    decision.expires_at_utc = datetime.now(UTC) - timedelta(minutes=1)
+    db_session.commit()
 
-    # Fresh telemetry adapter reports healthy metrics after remediation
-    healthy_fresh_adapter = MockTelemetryAdapter(fault_injected=False)
-    rem_service = RemediationService(
-        session=remediation_db,
-        telemetry_adapter=healthy_fresh_adapter,
-    )
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.violation_code == "APPROVAL_EXPIRED"
+    db_session.refresh(incident)
+    assert incident.approval_status == ApprovalStatus.EXPIRED.value
 
-    rem_service.record_approval_decision(
-        proposal_id=proposal_id,
-        approver_id="sre.rasool",
-        decision="APPROVED",
-        reason="Verified DB pool saturation in Prometheus; approving pool reset.",
-    )
-
-    exec_1, verif_1 = rem_service.execute_and_verify_proposal(
-        proposal_id=proposal_id,
-        parameters={"force": True},
-        dry_run=False,
-    )
-    assert exec_1.execution_status == RemediationExecutionStatus.SUCCEEDED.value
-    assert verif_1.recovered is True
-    assert (
-        verif_1.verification_status
-        == RecoveryVerificationStatus.VERIFIED_RECOVERED.value
-    )
-
-    # Second call with same proposal must be strictly idempotent (no duplicate execution row)
-    exec_2, verif_2 = rem_service.execute_and_verify_proposal(proposal_id=proposal_id)
-    assert exec_2.id == exec_1.id
-    assert verif_2.id == verif_1.id
-    all_execs = list(remediation_db.scalars(select(ActionExecution)).all())
-    assert len(all_execs) == 1
+    _approve(svc, proposal_id)  # fresh human decision is accepted after expiry
+    execution, verification = svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert verification.recovered is True
+    assert execution.execution_status == RemediationExecutionStatus.SUCCEEDED.value
 
 
-def test_execution_escalates_when_fresh_telemetry_remains_unhealthy(
-    remediation_db: Session,
+# ------------------------------------------------------------------ execution
+def test_dry_run_never_claims_recovery_or_mutates_the_system(db_session: Session) -> None:
+    """Regression: a dry run used to end as VERIFIED_RECOVERED / RESOLVED."""
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    _approve(svc, proposal_id)
+
+    execution, verification = svc.execute_and_verify_proposal(proposal_id, dry_run=True)
+
+    assert execution.dry_run is True
+    assert execution.execution_status == RemediationExecutionStatus.DRY_RUN_COMPLETED.value
+    assert verification.recovered is False
+    assert verification.verification_status == RecoveryVerificationStatus.NOT_ATTEMPTED.value
+    db_session.refresh(incident)
+    assert incident.incident_status == IncidentStatus.INVESTIGATING.value
+    assert incident.recovery_verification_status == RecoveryVerificationStatus.NOT_ATTEMPTED.value
+    assert get_mock_environment().fault_injected is True, "dry run must not change the system"
+
+
+def test_global_dry_run_switch_cannot_be_bypassed_per_request(db_session: Session) -> None:
+    """Regression: dry_run=False in the request used to override REMEDIATION_DRY_RUN_ONLY."""
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    _approve(svc, proposal_id)
+
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.violation_code == "LIVE_EXECUTION_DISABLED"
+    # Omitting dry_run under the global switch silently degrades to a dry run.
+    execution, _ = svc.execute_and_verify_proposal(proposal_id)
+    assert execution.dry_run is True
+    assert get_mock_environment().fault_injected is True
+
+
+def test_live_execution_verifies_recovery_and_is_idempotent(
+    db_session: Session, live: None
 ) -> None:
-    """Verify incident is ESCALATED and not marked RESOLVED if fresh telemetry still fails."""
-    _incident_id, proposal_id = _seed_investigated_incident(remediation_db)
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    _approve(svc, proposal_id)
 
-    # Fresh telemetry still shows fault_injected=True (unhealthy after action)
-    still_faulty_adapter = MockTelemetryAdapter(fault_injected=True)
-    rem_service = RemediationService(
-        session=remediation_db,
-        telemetry_adapter=still_faulty_adapter,
+    first_exec, first_ver = svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert first_exec.execution_status == RemediationExecutionStatus.SUCCEEDED.value
+    assert first_ver.recovered is True
+    assert first_ver.samples_evaluated == 2
+    assert first_exec.parameters_json == {}
+    db_session.refresh(incident)
+    assert incident.incident_status == IncidentStatus.RESOLVED.value
+    assert get_mock_environment().fault_injected is False
+
+    again_exec, again_ver = svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert (again_exec.id, again_ver.id) == (first_exec.id, first_ver.id)
+    assert len(list(db_session.scalars(select(ActionExecution)).all())) == 1
+
+
+def test_execution_that_does_not_fix_the_system_escalates_instead_of_resolving(
+    db_session: Session, live: None
+) -> None:
+    """A "successful" action with unchanged telemetry is not recovery."""
+
+    class _NoOpExecutor(MockRemediationExecutor):
+        def execute(self, request: ActionRequest, dry_run: bool) -> ExecutionOutcome:
+            return super().execute(request, dry_run)  # environment=None: fault stays
+
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session, executor=_NoOpExecutor())
+    _approve(svc, proposal_id)
+
+    execution, verification = svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert execution.execution_status == RemediationExecutionStatus.SUCCEEDED.value
+    assert verification.recovered is False
+    assert verification.verification_status == RecoveryVerificationStatus.ESCALATED.value
+    db_session.refresh(incident)
+    assert incident.incident_status == IncidentStatus.MITIGATING.value
+
+
+def test_preconditions_block_execution_when_the_fault_is_gone(
+    db_session: Session, live: None
+) -> None:
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    _approve(svc, proposal_id)
+    get_mock_environment().clear_fault()  # the system recovered by itself meanwhile
+
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.violation_code == "PRECONDITION_NOT_MET"
+    assert list(db_session.scalars(select(ActionExecution)).all()) == []
+
+
+def test_unverifiable_preconditions_fail_closed(db_session: Session, live: None) -> None:
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session, telemetry_adapter=ScriptedTelemetryAdapter({}))
+    _approve(svc, proposal_id)
+
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.violation_code == "PRECONDITION_UNVERIFIABLE"
+
+
+def test_crash_after_claim_never_causes_a_second_execution(db_session: Session, live: None) -> None:
+    """The EXECUTING row is committed before the side effect, so retries cannot duplicate it."""
+    calls = {"n": 0}
+
+    class _CrashingExecutor:
+        def execute(self, request: ActionRequest, dry_run: bool) -> ExecutionOutcome:
+            calls["n"] += 1
+            raise KeyboardInterrupt  # BaseException: simulates the process dying mid-action
+
+    _incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session, executor=_CrashingExecutor())
+    _approve(svc, proposal_id)
+
+    with pytest.raises(KeyboardInterrupt):
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    db_session.rollback()
+    stored = db_session.scalar(select(ActionExecution))
+    assert stored is not None
+    assert stored.execution_status == RemediationExecutionStatus.EXECUTING.value
+
+    with pytest.raises(ConflictError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.conflict_code == "EXECUTION_INDETERMINATE"
+    assert calls["n"] == 1
+
+
+def test_failed_execution_is_escalated_and_retries_are_bounded(
+    db_session: Session, live: None
+) -> None:
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(
+        session=db_session, executor=MockRemediationExecutor(simulate_execution_failure=True)
     )
+    _approve(svc, proposal_id)
 
-    rem_service.record_approval_decision(
-        proposal_id=proposal_id,
-        approver_id="sre.mohammad",
-        decision="APPROVED",
-        reason="Approved for execution test.",
-    )
+    for attempt in range(3):
+        execution, verification = svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+        assert execution.execution_status == RemediationExecutionStatus.FAILED.value
+        assert verification.verification_status == RecoveryVerificationStatus.ESCALATED.value
+        assert verification.recovered is False
+        assert execution.idempotency_key.endswith(f"-live-{attempt + 1}")
 
-    exec_rec, verif_rec = rem_service.execute_and_verify_proposal(proposal_id=proposal_id)
-    assert exec_rec.execution_status == RemediationExecutionStatus.SUCCEEDED.value
-    assert verif_rec.recovered is False
-    assert verif_rec.verification_status == RecoveryVerificationStatus.ESCALATED.value
-    assert exec_rec.incident.incident_status == IncidentStatus.MITIGATING.value
+    with pytest.raises(PermissionDeniedError) as exc:
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert exc.value.violation_code == "MAX_EXECUTION_ATTEMPTS"
+    db_session.refresh(incident)
+    assert incident.incident_status == IncidentStatus.MITIGATING.value
 
 
-def test_approvals_api_endpoints_end_to_end(remediation_db: Session) -> None:
-    """Verify FastAPI /approvals endpoints enforce 403 before approval and 200 after."""
-    _incident_id, proposal_id = _seed_investigated_incident(remediation_db)
-    app = create_app()
+def test_execution_uses_only_parameters_bound_to_the_proposal(
+    db_session: Session, live: None
+) -> None:
+    _incident, proposal_id = seed_incident(db_session)
+    proposal = db_session.get(RemediationProposal, proposal_id)
+    assert proposal is not None
+    assert proposal.parameters_json == {}
+    assert proposal.requested_by == "agent.investigation_graph"
 
-    def override_get_db() -> Generator[Session, None, None]:
-        yield remediation_db
+    seen: list[dict[str, object]] = []
 
-    app.dependency_overrides[get_db] = override_get_db
-    client = TestClient(app)
+    class _Spy(MockRemediationExecutor):
+        def execute(self, request: ActionRequest, dry_run: bool) -> ExecutionOutcome:
+            seen.append(dict(request.parameters))
+            return super().execute(request, dry_run)
 
-    # 1. Execute without approval -> HTTP 403
-    unauth_resp = client.post(
-        f"/api/v1/approvals/proposals/{proposal_id}/execute",
-        json={"parameters": {"force": True}, "dry_run": True},
-    )
-    assert unauth_resp.status_code == 403
+    svc = RemediationService(session=db_session, executor=_Spy())
+    _approve(svc, proposal_id)
+    with pytest.raises(TypeError):
+        svc.execute_and_verify_proposal(  # type: ignore[call-arg]
+            proposal_id, dry_run=False, parameters={"force": True}
+        )
+    svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    assert seen == [{}]
 
-    # 2. Approve with human operator -> HTTP 200
-    decide_resp = client.post(
-        f"/api/v1/approvals/proposals/{proposal_id}/decide",
-        json={
-            "approver_id": "sre.rasool",
-            "decision": "APPROVED",
-            "reason": "Approving pool reset in disposable environment",
-            "expiry_minutes": 30,
-        },
-    )
-    assert decide_resp.status_code == 200
-    assert decide_resp.json()["decision"] == "APPROVED"
 
-    # 3. Execute after approval -> HTTP 200 and recovered=True
-    exec_resp = client.post(
-        f"/api/v1/approvals/proposals/{proposal_id}/execute",
-        json={"parameters": {"force": True}, "dry_run": True},
-    )
-    assert exec_resp.status_code == 200
-    payload = exec_resp.json()
-    assert payload["execution_status"] == "SUCCEEDED"
-    assert payload["recovered"] is True
-    assert payload["verification_status"] == "VERIFIED_RECOVERED"
+def test_resolved_incident_accepts_no_further_remediation(db_session: Session, live: None) -> None:
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    _approve(svc, proposal_id)
+    svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    db_session.refresh(incident)
+    assert incident.incident_status == IncidentStatus.RESOLVED.value
+    with pytest.raises(ConflictError):
+        svc.record_approval_decision(proposal_id, "sre.alice", "APPROVED", "late")
+
+
+def test_audit_trail_records_every_step_and_is_append_only(db_session: Session, live: None) -> None:
+    incident, proposal_id = seed_incident(db_session)
+    svc = RemediationService(session=db_session)
+    with pytest.raises(PermissionDeniedError):
+        svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+    _approve(svc, proposal_id)
+    svc.execute_and_verify_proposal(proposal_id, dry_run=False)
+
+    events = [
+        e.event_type
+        for e in db_session.scalars(
+            select(AuditEvent).where(AuditEvent.incident_id == incident.id)
+        ).all()
+    ]
+    for expected in (
+        "remediation.execution.rejected",
+        "remediation.approval.approved",
+        "remediation.execution.started",
+        "remediation.action.executed",
+        "remediation.verification.completed",
+    ):
+        assert expected in events
+
+    event = db_session.scalar(select(AuditEvent))
+    assert event is not None
+    event.actor = "tampered"
+    with pytest.raises(ValueError, match="append-only"):
+        db_session.commit()
+    db_session.rollback()
+    db_session.delete(event)
+    with pytest.raises(ValueError, match="append-only"):
+        db_session.commit()
+    db_session.rollback()
+    assert db_session.scalar(select(VerificationResult)) is not None
+    assert db_session.get(Incident, incident.id) is not None
+
+
+def test_mock_adapter_with_shared_environment_reflects_execution() -> None:
+    env = get_mock_environment()
+    adapter = MockTelemetryAdapter(environment=env)
+    assert adapter.fault_injected is True
+    env.clear_fault()
+    assert adapter.fault_injected is False

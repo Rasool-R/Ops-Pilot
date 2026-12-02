@@ -1,11 +1,28 @@
+# OpsPilot local/disposable stack.
+# Secrets are REQUIRED (no insecure defaults): run `python scripts/init_local_secrets.py` first.
+name: opspilot
+
+x-hardened: &hardened
+  security_opt:
+    - "no-new-privileges:true"
+  cap_drop:
+    - ALL
+
+x-app-env: &app-env
+  APP_ENV: ${APP_ENV:-development}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-opspilot_user}:${POSTGRES_PASSWORD:?run scripts/init_local_secrets.py}@postgres:5432/${POSTGRES_DB:-opspilot_db}
+
 services:
   postgres:
     image: postgres:16-alpine
     container_name: opspilot-postgres
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-opspilot_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local_dev_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/init_local_secrets.py}
       POSTGRES_DB: ${POSTGRES_DB:-opspilot_db}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
@@ -14,7 +31,7 @@ services:
     networks:
       - opspilot_net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-opspilot_user} -d $${POSTGRES_DB:-opspilot_db}"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -22,18 +39,50 @@ services:
     deploy:
       resources:
         limits:
+          pids: 256
           cpus: "1.0"
           memory: 512M
 
-  ecomm-simulator:
+  migrate:
     build:
       context: .
       dockerfile: Dockerfile
+    image: opspilot:local
+    container_name: opspilot-migrate
+    <<: *hardened
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      <<: *app-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - opspilot_net
+    deploy:
+      resources:
+        limits:
+          pids: 256
+          cpus: "0.5"
+          memory: 256M
+
+  ecomm-simulator:
+    image: opspilot:local
     container_name: opspilot-simulator
+    <<: *hardened
     restart: unless-stopped
     command: ["uvicorn", "app.simulator.service:simulator_app", "--host", "0.0.0.0", "--port", "8001"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      SIMULATOR_ADMIN_TOKEN: ${SIMULATOR_ADMIN_TOKEN:?run scripts/init_local_secrets.py}
     ports:
-      - "127.0.0.1:8001:8001"
+      - "127.0.0.1:${SIMULATOR_PORT:-8001}:8001"
     networks:
       - opspilot_net
     healthcheck:
@@ -45,23 +94,25 @@ services:
     deploy:
       resources:
         limits:
+          pids: 256
           cpus: "0.5"
           memory: 256M
 
   prometheus:
     image: prom/prometheus:v2.51.0
     container_name: opspilot-prometheus
+    <<: *hardened
     restart: unless-stopped
     command:
       - "--config.file=/etc/prometheus/prometheus.yaml"
       - "--storage.tsdb.path=/prometheus"
       - "--storage.tsdb.retention.time=24h"
-      - "--web.enable-lifecycle"
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./monitoring/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
       - ./monitoring/alert_rules.yaml:/etc/prometheus/alert_rules.yaml:ro
+      - prometheus_data:/prometheus
     depends_on:
       ecomm-simulator:
         condition: service_healthy
@@ -75,20 +126,25 @@ services:
     deploy:
       resources:
         limits:
+          pids: 256
           cpus: "0.5"
           memory: 512M
 
   alertmanager:
     image: prom/alertmanager:v0.27.0
     container_name: opspilot-alertmanager
+    <<: *hardened
     restart: unless-stopped
     command:
       - "--config.file=/etc/alertmanager/alertmanager.yaml"
       - "--storage.path=/alertmanager"
     ports:
-      - "127.0.0.1:9093:9093"
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
     volumes:
       - ./monitoring/alertmanager.yaml:/etc/alertmanager/alertmanager.yaml:ro
+      - alertmanager_data:/alertmanager
+    secrets:
+      - webhook_token
     networks:
       - opspilot_net
     healthcheck:
@@ -99,30 +155,42 @@ services:
     deploy:
       resources:
         limits:
+          pids: 256
           cpus: "0.25"
           memory: 128M
 
   opspilot-app:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: opspilot:local
     container_name: opspilot-app
+    <<: *hardened
     restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
     environment:
-      APP_ENV: ${APP_ENV:-development}
+      <<: *app-env
       APP_HOST: 0.0.0.0
       APP_PORT: 8000
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-opspilot_user}:${POSTGRES_PASSWORD:-local_dev_password}@postgres:5432/${POSTGRES_DB:-opspilot_db}
+      API_KEYS: ${API_KEYS:?run scripts/init_local_secrets.py}
+      WEBHOOK_SHARED_SECRET: ${WEBHOOK_SHARED_SECRET:?run scripts/init_local_secrets.py}
+      SIMULATOR_ADMIN_TOKEN: ${SIMULATOR_ADMIN_TOKEN:?run scripts/init_local_secrets.py}
       PROMETHEUS_BASE_URL: http://prometheus:9090
       ALERTMANAGER_BASE_URL: http://alertmanager:9093
-      USE_MOCK_TELEMETRY: ${USE_MOCK_TELEMETRY:-true}
+      LOG_BACKEND_BASE_URL: http://ecomm-simulator:8001
+      SIMULATOR_BASE_URL: http://ecomm-simulator:8001
+      USE_MOCK_TELEMETRY: ${USE_MOCK_TELEMETRY:-false}
+      REMEDIATION_EXECUTOR: ${REMEDIATION_EXECUTOR:-simulator}
       REMEDIATION_DRY_RUN_ONLY: ${REMEDIATION_DRY_RUN_ONLY:-true}
+      VERIFICATION_INTERVAL_SECONDS: ${VERIFICATION_INTERVAL_SECONDS:-15}
+      LLM_API_KEY: ${LLM_API_KEY:-unconfigured}
+      LLM_API_BASE_URL: ${LLM_API_BASE_URL:-https://api.openai.com/v1}
+      LANGCHAIN_TRACING_V2: ${LANGCHAIN_TRACING_V2:-false}
+      LANGCHAIN_API_KEY: ${LANGCHAIN_API_KEY:-unconfigured}
     ports:
       - "127.0.0.1:${APP_PORT:-8000}:8000"
     depends_on:
-      postgres:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       ecomm-simulator:
         condition: service_healthy
     networks:
@@ -130,12 +198,21 @@ services:
     deploy:
       resources:
         limits:
+          pids: 256
           cpus: "1.0"
           memory: 512M
+
+secrets:
+  webhook_token:
+    file: ./.secrets/webhook_token
 
 volumes:
   postgres_data:
     name: opspilot_postgres_data
+  prometheus_data:
+    name: opspilot_prometheus_data
+  alertmanager_data:
+    name: opspilot_alertmanager_data
 
 networks:
   opspilot_net:

@@ -49,23 +49,32 @@ def test_liveness_endpoint_returns_ok() -> None:
     assert payload["service"] == "OpsPilot"
 
 
-def test_readiness_endpoint_when_db_is_healthy() -> None:
-    """Verify /api/v1/health/ready returns HTTP 200 when SELECT 1 succeeds."""
-    app = create_app()
-    mock_session = MagicMock()
-
-    def override_get_db() -> Generator[MagicMock, None, None]:
-        yield mock_session
-
-    app.dependency_overrides[get_db] = override_get_db
-    client = TestClient(app)
-
+def test_readiness_endpoint_when_db_and_schema_are_healthy(
+    client: TestClient,
+) -> None:
+    """Healthy DB (SQLite skips the Alembic check) reports ready."""
     response = client.get("/api/v1/health/ready")
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ready"
     assert payload["database"] == "ok"
-    mock_session.execute.assert_called_once()
+    assert payload["schema_status"] == "skipped_sqlite"
+
+
+def test_readiness_is_degraded_when_migrations_are_not_applied(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Container startup is not schema correctness: an outdated schema must fail readiness."""
+    monkeypatch.setattr(
+        "app.api.health.check_schema_current",
+        lambda _db: (False, "schema_outdated: current=None expected=0004_integrity_hardening"),
+    )
+    response = client.get("/api/v1/health/ready")
+    assert response.status_code == 503
+    payload = response.json()
+    assert payload["status"] == "degraded"
+    assert payload["database"] == "ok"
+    assert "schema_outdated" in payload["schema_status"]
 
 
 def test_readiness_endpoint_when_db_fails() -> None:

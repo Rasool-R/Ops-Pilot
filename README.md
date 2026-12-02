@@ -1,33 +1,80 @@
 # OpsPilot — Stateful Agentic AIOps Platform
 
-OpsPilot is a stateful incident-management and root-cause analysis (RCA) platform designed for alert ingestion, bounded evidence collection, hypothesis-driven diagnostics, policy-controlled remediation, fresh-telemetry recovery verification, and auditable incident reporting.
+OpsPilot ingests alerts, correlates them into incidents, runs a **LangGraph** root-cause investigation
+over bounded telemetry (Prometheus metrics + structured logs + approved runbooks), proposes
+**policy-gated** remediation, requires **explicit human approval**, executes at most once, and
+**verifies recovery from fresh telemetry** before an incident can be marked resolved. Every step is
+persisted and auditable in PostgreSQL.
 
-## 1. Core Principles
-- **Stateful Incident Lifecycle:** Tracks distinct state machines for incident lifecycle, investigation, approval, remediation execution, and recovery verification.
-- **Strict Epistemic Separation:** Keeps **observed telemetry facts**, **hypotheses/inferences**, **recommendations/actions**, and **unknowns/uncertainty** explicitly separate.
-- **Safety & Policy First:** The LLM proposes actions but never authorizes them. All production-impacting actions require deterministic policy validation and explicit human approval.
-- **Verified Recovery:** Action execution is never treated as proof of recovery; recovery requires verification against fresh telemetry.
+## 1. Core principles
+- **Distinct state machines** for incident lifecycle, investigation, approval, remediation execution
+  and recovery verification (enforced by `CHECK` constraints).
+- **Epistemic separation:** observed facts, hypotheses, recommendations and unknowns are separate
+  objects. Hypotheses are derived from evidence, never from a known scenario.
+- **The LLM proposes wording, never authority.** Approval identity comes from the authenticated
+  credential; approval is bound to the proposal's parameters; deterministic policy and live
+  preconditions run immediately before execution.
+- **Execution ≠ recovery.** A dry run or an unchanged system never produces `RESOLVED`.
 
-## 2. Team Ownership Boundaries
-- **Rasool (Developer A) — AI, Backend, and PostgreSQL Application Engineering:**
-  Owns LangChain/LangGraph orchestration, prompts, bounded tools, RAG/runbooks, LangSmith evaluations, FastAPI services, domain schemas, and all PostgreSQL application engineering (schema semantics, SQLAlchemy models, repositories, transactions, idempotency, Alembic migrations, and checkpointer integration design).
-- **Mohammad (Developer B) — DevOps, SRE, and Infrastructure:**
-  Owns Docker/Compose, container hardening, Prometheus/Alertmanager, telemetry pipeline health, simulator infrastructure, GitHub Actions CI/CD, secret management, and PostgreSQL service operations only (deployment, volumes, networking, health checks, backups).
+## 2. Quick start (Docker Compose)
+```bash
+python scripts/init_local_secrets.py      # random secrets -> .env and .secrets/webhook_token
+docker compose up --build -d              # postgres -> migrate (alembic) -> simulator/app/prometheus/alertmanager
+curl -s localhost:8000/api/v1/health/ready   # {"status":"ready", "schema_status":"ok", ...}
+```
+Credentials live in `.env` (`API_KEYS`: `principal:role:token`, roles `viewer|operator|approver`).
 
-## 3. Target MVP Scenario
-- **Simulated Topology:** `frontend`, `api-gateway`, `order-service`, `payment-service`, `inventory-service`, and `postgres`.
-- **Synthetic Incident:** Elevated HTTP `5xx` responses and latency spikes triggered by PostgreSQL connection-pool exhaustion (with ground truth hidden from the agent).
+Walk through the demo incident:
+```bash
+TOKEN_OP=...   # operator token from .env      TOKEN_AP=...   # approver token from .env
+SIM=...        # SIMULATOR_ADMIN_TOKEN from .env
+curl -X POST localhost:8001/admin/scenario/trigger -H "Authorization: Bearer $SIM"
+# ~90 s later Prometheus fires 3 alerts -> ONE incident, investigated in the background
+curl -s localhost:8000/api/v1/incidents -H "Authorization: Bearer $TOKEN_OP"
+curl -s localhost:8000/api/v1/incidents/<id>/lifecycle -H "Authorization: Bearer $TOKEN_OP"   # -> proposal_id
+curl -X POST localhost:8000/api/v1/approvals/proposals/<pid>/decide -H "Authorization: Bearer $TOKEN_AP" \
+     -H 'content-type: application/json' -d '{"decision":"APPROVED","reason":"Pool saturation confirmed."}'
+# Live execution additionally requires REMEDIATION_DRY_RUN_ONLY=false in .env (default: true = dry run only)
+curl -X POST localhost:8000/api/v1/approvals/proposals/<pid>/execute -H "Authorization: Bearer $TOKEN_OP" \
+     -H 'content-type: application/json' -d '{"dry_run":false}'
+```
+HTML report: `GET /api/v1/incidents/<id>/ui`. Own metrics: `GET /metrics`.
 
-## 4. Repository Structure
-See `docs/architecture.md` for component boundaries and `docs/implementation-plan.md` for phase gates.
+### Windows (PowerShell)
+Run everything from the project root in PowerShell with Docker Desktop running (`&&`, `tail`, `grep`
+and `curl -H` are bash-only; use the forms below).
+```powershell
+python scripts\init_local_secrets.py
+docker compose config -q; if ($LASTEXITCODE -eq 0) { "compose OK" }
+docker compose up --build -d
+docker compose logs migrate --tail 5
+Invoke-RestMethod http://localhost:8000/api/v1/health/ready
+# full demo (fault -> alerts -> RCA -> approval -> dry run); add -Live for real remediation
+powershell -ExecutionPolicy Bypass -File .\scripts\demo_walkthrough.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\demo_walkthrough.ps1 -Live
+```
+`-Live` needs `REMEDIATION_DRY_RUN_ONLY=false` in `.env` followed by `docker compose up -d opspilot-app`.
 
-## 5. Quick Start
-1. Copy `.env.example` to `.env` and populate local non-production placeholders.
-2. Start infrastructure services (once Phase 1 Compose files are verified).
-3. Run database migrations and test suites via `pytest`.
+## 3. Local development
+```bash
+pip install -e ".[dev]"
+ruff check . && ruff format --check . && mypy app tests evaluation scripts
+pytest -m "not postgres"                                  # no external services needed
+TEST_DATABASE_URL=postgresql+psycopg://... pytest -m postgres   # real PostgreSQL (drops `public`!)
+python -m evaluation.run_eval && python -m scripts.verify_mvp_readiness
+```
 
-## 6. Documentation Index
-- [Architecture Overview](docs/architecture.md)
-- [Implementation Plan & Roadmap](docs/implementation-plan.md)
-- [Team Collaboration Charter](docs/collaboration.md)
-- [Shared Integration Contracts](docs/integration-contracts.md)
+## 4. Safety defaults
+`REMEDIATION_DRY_RUN_ONLY=true` (cannot be overridden per request), `USE_MOCK_TELEMETRY` and
+`REMEDIATION_EXECUTOR=mock` are rejected when `APP_ENV=production`, all ports bind to `127.0.0.1`,
+every endpoint except `/health*` and `/metrics` requires credentials and fails closed if none are
+configured. See [docs/security.md](docs/security.md) for the model and its **known gaps**.
+
+## 5. Documentation
+[Architecture](docs/architecture.md) · [Graph workflow](docs/graph-workflow.md) ·
+[Security](docs/security.md) · [Data model](docs/data-model.md) ·
+[Integration contracts](docs/integration-contracts.md) · [Telemetry contracts](docs/telemetry-contracts.md) ·
+[Testing](docs/testing.md) · [Evaluation](docs/evaluation.md) · [Deployment](docs/deployment.md) ·
+[Troubleshooting](docs/troubleshooting.md) · [Implementation plan & evidence](docs/implementation-plan.md) ·
+[Task board](docs/task-board.md) · [Collaboration](docs/collaboration.md) ·
+[ADRs](docs/decisions/)

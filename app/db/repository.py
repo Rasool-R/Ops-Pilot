@@ -1,13 +1,15 @@
 """Application data-access repository with idempotent persistence."""
 
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.agents.state import InvestigationState
 from app.db.models import (
+    ACTIVE_INCIDENT_STATUSES,
     Alert,
     ApprovalStatus,
     AuditEvent,
@@ -24,6 +26,9 @@ from app.db.models import (
     ServiceId,
     Severity,
 )
+
+if TYPE_CHECKING:  # the persistence layer only needs the shape of the final state
+    from app.agents.state import InvestigationState
 
 
 class NormalizedAlertInput(BaseModel):
@@ -46,87 +51,104 @@ class IncidentRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
 
+    def _find_active_incident(self, service_id: str) -> Incident | None:
+        """Return the single active incident for a service, if any."""
+        return self._session.scalar(
+            select(Incident)
+            .where(
+                Incident.service_id == service_id,
+                Incident.incident_status.in_(ACTIVE_INCIDENT_STATUSES),
+            )
+            .order_by(Incident.created_at_utc.desc())
+        )
+
     def ingest_alert(self, alert_in: NormalizedAlertInput) -> tuple[Incident, Alert, bool]:
-        """Ingest a normalized alert idempotently and correlate it with an active incident."""
+        """Ingest a normalized alert idempotently and correlate it with the active incident.
+
+        Correlation rule: at most one active incident per service (enforced by a partial unique
+        index). Concurrent alerts that race to create the incident lose gracefully and attach to
+        the winner; concurrent duplicates of the same alert are collapsed by idempotency_key.
+        """
         existing_alert = self._session.scalar(
             select(Alert).where(Alert.idempotency_key == alert_in.idempotency_key)
         )
         if existing_alert is not None:
             return existing_alert.incident, existing_alert, False
 
-        active_statuses = (
-            IncidentStatus.OPEN.value,
-            IncidentStatus.INVESTIGATING.value,
-            IncidentStatus.MITIGATING.value,
-        )
-        incident = self._session.scalar(
-            select(Incident)
-            .where(
-                Incident.service_id == alert_in.service_id.value,
-                Incident.alert_fingerprint == alert_in.alert_fingerprint,
-                Incident.incident_status.in_(active_statuses),
-            )
-            .order_by(Incident.created_at_utc.desc())
-        )
-
         created_new_incident = False
+        incident = self._find_active_incident(alert_in.service_id.value)
         if incident is None:
-            created_new_incident = True
-            incident = Incident(
-                service_id=alert_in.service_id.value,
-                alert_fingerprint=alert_in.alert_fingerprint,
-                title=alert_in.title,
-                severity=alert_in.severity.value,
-                incident_status=IncidentStatus.OPEN.value,
-                investigation_status=InvestigationStatus.PENDING.value,
-                approval_status=ApprovalStatus.NOT_REQUIRED.value,
-                remediation_execution_status=RemediationExecutionStatus.NOT_STARTED.value,
-                recovery_verification_status=RecoveryVerificationStatus.PENDING.value,
-            )
-            self._session.add(incident)
-            self._session.flush()
-
-            self._session.add(
-                AuditEvent(
-                    incident_id=incident.id,
-                    event_type="incident.created",
-                    actor="system.alert_ingestor",
-                    details_json={
-                        "service_id": incident.service_id,
-                        "alert_fingerprint": incident.alert_fingerprint,
-                        "severity": incident.severity,
-                    },
-                )
-            )
+            try:
+                with self._session.begin_nested():
+                    incident = Incident(
+                        service_id=alert_in.service_id.value,
+                        alert_fingerprint=alert_in.alert_fingerprint,
+                        title=alert_in.title,
+                        severity=alert_in.severity.value,
+                        incident_status=IncidentStatus.OPEN.value,
+                        investigation_status=InvestigationStatus.PENDING.value,
+                        approval_status=ApprovalStatus.NOT_REQUIRED.value,
+                        remediation_execution_status=RemediationExecutionStatus.NOT_STARTED.value,
+                        recovery_verification_status=RecoveryVerificationStatus.PENDING.value,
+                    )
+                    self._session.add(incident)
+                    self._session.flush()
+                    self._session.add(
+                        AuditEvent(
+                            incident_id=incident.id,
+                            event_type="incident.created",
+                            actor="system.alert_ingestor",
+                            details_json={
+                                "service_id": incident.service_id,
+                                "alert_fingerprint": incident.alert_fingerprint,
+                                "severity": incident.severity,
+                            },
+                        )
+                    )
+                created_new_incident = True
+            except IntegrityError:
+                # Lost the race to another request that created the active incident.
+                incident = self._find_active_incident(alert_in.service_id.value)
+                if incident is None:
+                    raise
         else:
             incident.updated_at_utc = datetime.now(UTC)
 
-        alert = Alert(
-            incident_id=incident.id,
-            idempotency_key=alert_in.idempotency_key,
-            alert_fingerprint=alert_in.alert_fingerprint,
-            service_id=alert_in.service_id.value,
-            severity=alert_in.severity.value,
-            starts_at_utc=alert_in.starts_at_utc,
-            ends_at_utc=alert_in.ends_at_utc,
-            labels_json=dict(alert_in.labels),
-            annotations_json=dict(alert_in.annotations),
-        )
-        self._session.add(alert)
-        self._session.flush()
-
-        self._session.add(
-            AuditEvent(
-                incident_id=incident.id,
-                event_type="alert.ingested",
-                actor="system.alert_ingestor",
-                details_json={
-                    "alert_id": alert.id,
-                    "idempotency_key": alert.idempotency_key,
-                    "created_new_incident": created_new_incident,
-                },
+        try:
+            with self._session.begin_nested():
+                alert = Alert(
+                    incident_id=incident.id,
+                    idempotency_key=alert_in.idempotency_key,
+                    alert_fingerprint=alert_in.alert_fingerprint,
+                    service_id=alert_in.service_id.value,
+                    severity=alert_in.severity.value,
+                    starts_at_utc=alert_in.starts_at_utc,
+                    ends_at_utc=alert_in.ends_at_utc,
+                    labels_json=dict(alert_in.labels),
+                    annotations_json=dict(alert_in.annotations),
+                )
+                self._session.add(alert)
+                self._session.flush()
+                self._session.add(
+                    AuditEvent(
+                        incident_id=incident.id,
+                        event_type="alert.ingested",
+                        actor="system.alert_ingestor",
+                        details_json={
+                            "alert_id": alert.id,
+                            "idempotency_key": alert.idempotency_key,
+                            "created_new_incident": created_new_incident,
+                        },
+                    )
+                )
+        except IntegrityError:
+            duplicate = self._session.scalar(
+                select(Alert).where(Alert.idempotency_key == alert_in.idempotency_key)
             )
-        )
+            if duplicate is None:
+                raise
+            self._session.commit()
+            return duplicate.incident, duplicate, False
 
         self._session.commit()
         self._session.refresh(incident)
@@ -137,28 +159,25 @@ class IncidentRepository:
         self,
         alert_in: NormalizedAlertInput,
     ) -> tuple[Incident | None, bool]:
-        """Correlate an Alertmanager resolved notification with an active incident."""
-        active_statuses = (
-            IncidentStatus.OPEN.value,
-            IncidentStatus.INVESTIGATING.value,
-            IncidentStatus.MITIGATING.value,
-        )
+        """Correlate an Alertmanager resolved notification with the alert it resolves."""
         incident = self._session.scalar(
             select(Incident)
-            .where(
-                Incident.service_id == alert_in.service_id.value,
-                Incident.alert_fingerprint == alert_in.alert_fingerprint,
-                Incident.incident_status.in_(active_statuses),
-            )
+            .join(Alert, Alert.incident_id == Incident.id)
+            .where(Alert.alert_fingerprint == alert_in.alert_fingerprint)
             .order_by(Incident.created_at_utc.desc())
         )
+        # Normal ordering is: remediation resolves the incident first, then the alert clears,
+        # so the incident must be matched regardless of its (possibly RESOLVED) status.
         if incident is None:
             return None, False
 
         now = datetime.now(UTC)
         resolved_time = alert_in.ends_at_utc or now
         for existing_alert in incident.alerts:
-            if existing_alert.ends_at_utc is None:
+            if (
+                existing_alert.alert_fingerprint == alert_in.alert_fingerprint
+                and existing_alert.ends_at_utc is None
+            ):
                 existing_alert.ends_at_utc = resolved_time
 
         incident.updated_at_utc = now
@@ -177,10 +196,64 @@ class IncidentRepository:
         self._session.refresh(incident)
         return incident, True
 
+    def try_claim_investigation(self, incident_id: str, stale_after_minutes: int = 10) -> bool:
+        """Atomically claim the right to investigate; False if another run is in progress."""
+        from datetime import timedelta
+
+        now = datetime.now(UTC)
+        stale_before = now - timedelta(minutes=stale_after_minutes)
+        result = self._session.execute(
+            update(Incident)
+            .where(
+                Incident.id == incident_id,
+                (Incident.investigation_status != InvestigationStatus.RUNNING.value)
+                | (Incident.updated_at_utc < stale_before),
+            )
+            .values(
+                investigation_status=InvestigationStatus.RUNNING.value,
+                updated_at_utc=now,
+            )
+        )
+        self._session.commit()
+        return bool(result.rowcount)  # type: ignore[attr-defined]
+
+    def mark_investigation_failed(self, incident_id: str, thread_id: str, error: str) -> None:
+        """Record a failed investigation run (with its checkpoint thread) for later resume."""
+        incident = self.get_incident_by_id(incident_id)
+        if incident is None:
+            return
+        incident.investigation_status = InvestigationStatus.FAILED.value
+        incident.updated_at_utc = datetime.now(UTC)
+        self._session.add(
+            AuditEvent(
+                incident_id=incident.id,
+                event_type="investigation.failed",
+                actor="agent.investigation_graph",
+                details_json={"thread_id": thread_id, "error": error},
+            )
+        )
+        self._session.commit()
+
+    def last_failed_thread_id(self, incident_id: str) -> str | None:
+        """Return the checkpoint thread id of the most recent failed investigation."""
+        events = self._session.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.incident_id == incident_id,
+                AuditEvent.event_type == "investigation.failed",
+            )
+            .order_by(AuditEvent.created_at_utc.desc())
+        ).all()
+        for event in events:
+            thread = event.details_json.get("thread_id")
+            if isinstance(thread, str):
+                return thread
+        return None
+
     def save_investigation_outcome(
         self,
         incident_id: str,
-        final_state: InvestigationState,
+        final_state: "InvestigationState",
     ) -> Incident:
         """Persist evidence, hypotheses, diagnostics, proposals, and report idempotently."""
         incident = self.get_incident_by_id(incident_id)
@@ -268,9 +341,7 @@ class IncidentRepository:
         for rec in final_state.recommendations:
             idem_key = f"prop-{incident.id}-{rec.action_type}-{rec.target_service.value}"
             existing_prop = self._session.scalar(
-                select(RemediationProposal).where(
-                    RemediationProposal.idempotency_key == idem_key
-                )
+                select(RemediationProposal).where(RemediationProposal.idempotency_key == idem_key)
             )
             if existing_prop is None:
                 self._session.add(
@@ -283,6 +354,8 @@ class IncidentRepository:
                         rationale=rec.rationale,
                         requires_human_approval=rec.requires_human_approval,
                         preconditions_json=list(rec.preconditions),
+                        parameters_json=dict(rec.parameters),
+                        requested_by="agent.investigation_graph",
                         approval_status=(
                             ApprovalStatus.PENDING_APPROVAL.value
                             if rec.requires_human_approval
@@ -319,9 +392,14 @@ class IncidentRepository:
                 existing_rep.report_payload_json = payload_dict
 
         # 6. Update distinct state machines on Incident
+        # Re-running an investigation must never regress lifecycle or approval state.
         incident.investigation_status = final_state.investigation_status.value
-        incident.incident_status = IncidentStatus.INVESTIGATING.value
-        if final_state.recommendations:
+        if incident.incident_status == IncidentStatus.OPEN.value:
+            incident.incident_status = IncidentStatus.INVESTIGATING.value
+        if final_state.recommendations and incident.approval_status in (
+            ApprovalStatus.NOT_REQUIRED.value,
+            ApprovalStatus.PENDING_APPROVAL.value,
+        ):
             incident.approval_status = ApprovalStatus.PENDING_APPROVAL.value
         incident.updated_at_utc = datetime.now(UTC)
 

@@ -40,7 +40,7 @@ class InvestigationState(BaseModel):
     # Epistemically separated investigation artifacts
     observed_facts: list[ObservedFact] = Field(default_factory=list)
     hypotheses: list[Hypothesis] = Field(default_factory=list)
-    diagnostics_Queue: list[DiagnosticStep] = Field(default_factory=list)
+    diagnostics_queue: list[DiagnosticStep] = Field(default_factory=list)
     diagnostics_executed: list[DiagnosticStep] = Field(default_factory=list)
     recommendations: list[RemediationRecommendation] = Field(default_factory=list)
     unknowns: list[str] = Field(default_factory=list)

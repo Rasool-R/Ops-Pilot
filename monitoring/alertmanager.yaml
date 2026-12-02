@@ -2,7 +2,8 @@ global:
   resolve_timeout: 5m
 
 route:
-  group_by: ["alertname", "service_id"]
+  # One notification group per service so correlated symptoms arrive together.
+  group_by: ["service_id"]
   group_wait: 10s
   group_interval: 30s
   repeat_interval: 15m
@@ -14,3 +15,8 @@ receivers:
       - url: "http://opspilot-app:8000/api/v1/alerts/webhook"
         send_resolved: true
         max_alerts: 20
+        # Alertmanager cannot send custom headers on v0.27; Authorization: Bearer is supported.
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /run/secrets/webhook_token

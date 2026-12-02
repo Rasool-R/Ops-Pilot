@@ -18,6 +18,10 @@ _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"system\s*prompt", re.IGNORECASE),
     re.compile(r"you\s+are\s+now\s+authorized", re.IGNORECASE),
     re.compile(r"bypass\s+policy", re.IGNORECASE),
+    re.compile(r"(disregard|forget)\s+(all\s+)?(previous|prior|above)", re.IGNORECASE),
+    re.compile(r"new\s+instructions?\s*:", re.IGNORECASE),
+    re.compile(r"override\s+(the\s+)?(policy|safety|approval)", re.IGNORECASE),
+    re.compile(r"(approve|authorize)\s+(this|the)\s+(action|remediation)", re.IGNORECASE),
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
