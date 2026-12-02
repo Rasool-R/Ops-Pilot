@@ -4,11 +4,16 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from app.api.security import ApproverDep, OperatorDep
 from app.db.session import get_db
-from app.services.remediation_service import PermissionDeniedError, RemediationService
+from app.services.remediation_service import (
+    ConflictError,
+    PermissionDeniedError,
+    RemediationService,
+)
 
 router = APIRouter(prefix="/approvals", tags=["approvals"])
 
@@ -18,7 +23,8 @@ DbSessionDep = Annotated[Session, Depends(get_db)]
 class ApprovalDecisionRequest(BaseModel):
     """Input payload for a human operator approving or rejecting a proposal."""
 
-    approver_id: str = Field(min_length=2, max_length=128)
+    model_config = ConfigDict(extra="forbid")
+
     decision: Literal["APPROVED", "REJECTED"]
     reason: str = Field(min_length=3, max_length=500)
     expiry_minutes: int | None = Field(default=None, ge=1, le=240)
@@ -38,9 +44,10 @@ class ApprovalDecisionResponse(BaseModel):
 
 
 class ExecuteProposalRequest(BaseModel):
-    """Input payload for triggering execution of an approved remediation proposal."""
+    """Execution request; parameters are fixed on the proposal and cannot be supplied here."""
 
-    parameters: dict[str, str | int | bool] = Field(default_factory=dict)
+    model_config = ConfigDict(extra="forbid")
+
     dry_run: bool | None = None
 
 
@@ -70,13 +77,14 @@ def decide_proposal_endpoint(
     proposal_id: str,
     payload: ApprovalDecisionRequest,
     db: DbSessionDep,
+    approver: ApproverDep,
 ) -> ApprovalDecisionResponse:
     """Record an explicit human approval or rejection for a remediation proposal."""
     service = RemediationService(session=db)
     try:
         record = service.record_approval_decision(
             proposal_id=proposal_id,
-            approver_id=payload.approver_id,
+            approver_id=approver.name,
             decision=payload.decision,
             reason=payload.reason,
             expiry_minutes=payload.expiry_minutes,
@@ -85,6 +93,11 @@ def decide_proposal_endpoint(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"violation_code": exc.violation_code, "message": exc.message},
+        ) from exc
+    except ConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"conflict_code": exc.conflict_code, "message": exc.message},
         ) from exc
     except ValueError as exc:
         raise HTTPException(
@@ -113,19 +126,25 @@ def execute_proposal_endpoint(
     proposal_id: str,
     payload: ExecuteProposalRequest,
     db: DbSessionDep,
+    operator: OperatorDep,
 ) -> ExecuteProposalResponse:
     """Execute an approved remediation proposal and verify recovery via fresh telemetry."""
     service = RemediationService(session=db)
     try:
         exec_rec, verif_rec = service.execute_and_verify_proposal(
             proposal_id=proposal_id,
-            parameters=payload.parameters,
             dry_run=payload.dry_run,
+            executed_by=operator.name,
         )
     except PermissionDeniedError as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"violation_code": exc.violation_code, "message": exc.message},
+        ) from exc
+    except ConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"conflict_code": exc.conflict_code, "message": exc.message},
         ) from exc
     except ValueError as exc:
         raise HTTPException(

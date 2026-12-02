@@ -1,27 +1,26 @@
-# OpsPilot — Task Board
+# Task board
 
-Status values: `Backlog` | `Ready` | `In Progress` | `Blocked` | `In Review` | `Done`.
+One owner per task. Columns: **Owner** (accountable) · **Collab.** · **Labels** · **Depends** ·
+**Acceptance criteria** · **Tests** · **Docs** · **DoD** (all tasks: code review by code owner, tests in CI,
+docs/ADR updated, evidence recorded in `implementation-plan.md`) · **Status**.
 
-| Task ID | Phase | Title | Accountable Owner | Collaborator | Dependencies | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0-T1** | Phase 0 | Baseline contracts, collaboration charter, task board, and `.env.example` | Rasool | Mohammad | None | `Done` |
-| **P0-T2** | Phase 0 | Core architecture doc, implementation plan, `README.md`, `.gitignore`, and ADR-0001 | Rasool | Mohammad | P0-T1 | `Done` |
-| **P1-T1** | Phase 1 | FastAPI skeleton, `pyproject.toml`, Pydantic config, `/health`, SQLAlchemy session, unit tests | Rasool | — | P0-T2 | `Done` |
-| **P1-T2** | Phase 1 | Hardened Dockerfile, `docker-compose.yml` (Postgres + App), health checks, resource limits | Mohammad | — | P0-T2 | `Done` |
-| **P1-T3** | Phase 1 | GitHub Actions CI workflow, `CODEOWNERS`, and PR template | Mohammad | Rasool | P1-T1, P1-T2 | `Done` |
-| **P2-T1** | Phase 2 | Incident/Alert SQLAlchemy models, Alembic migration `0001`, idempotent repository | Rasool | — | P1-T1, P1-T2 | `Done` |
-| **P2-T2** | Phase 2 | Disposable e-commerce simulator service with DB pool exhaustion scenario | Mohammad | — | P1-T2 | `Done` |
-| **P3-T1** | Phase 3 | Bounded telemetry tools, mock/HTTP adapters, and log sanitization | Rasool | — | P2-T1 | `Done` |
-| **P3-T2** | Phase 3 | Prometheus, Alertmanager, alert rules, and contract alignment tests | Mohammad | — | P2-T2, P3-T1 | `Done` |
-| **P4-T1** | Phase 4 | Stateful RCA investigation graph, epistemic schemas, bounded loops, and graph tests | Rasool | — | P3-T1 | `Done` |
-| **P5-T1** | Phase 5 | RCA artifact persistence, Alembic migration `0002`, incident APIs, and safe resume | Rasool | — | P4-T1 | `Done` |
-| **P6-T1** | Phase 6 | LangSmith trace correlation, labeled dataset, and 8-metric evaluation suite | Rasool | — | P4-T1 | `Done` |
-| **P7-T1** | Phase 7 | Remediation policy catalog, human approval workflow, Alembic `0003`, fresh verification | Rasool | Mohammad | P5-T1 | `Done` |
-| **P8-T1** | Phase 8 | Alertmanager webhook ingestion, correlation, staleness checks, and webhook secret auth | Rasool | Mohammad | P3-T2, P5-T1 | `Done` |
-| **P9-T1** | Phase 9 | Operational runbooks, RAG retrieval with source attribution, gap disclosure, injection defense | Rasool | Mohammad | P4-T1 | `Done` |
-| **P10-T1** | Phase 10 | Incident lifecycle view, RCA report endpoint, and XSS-safe operator HTML UI | Rasool | — | P7-T1, P9-T1 | `Done` |
-| **P10-T2** | Phase 10 | Grafana incident dashboard and telemetry exposure review | Mohammad | — | P3-T2, P10-T1 | `Done` |
-| **P11-T1** | Phase 11 | Structured secret-redacting logger, data/graph docs, and app/AI security tests | Rasool | — | P10-T1 | `Done` |
-| **P11-T2** | Phase 11 | Deployment, backup/restore, troubleshooting docs, and infra readiness tests | Mohammad | — | P10-T2 | `Done` |
-| **P12-T1** | Phase 12 | End-to-end MVP scenario test, testing guide, and post-MVP capabilities ADR-0002 | Rasool | — | P11-T1, P11-T2 | `Done` |
-| **P12-T2** | Phase 12 | Automated MVP readiness verification script and final task board completion | Mohammad | Rasool | P12-T1 | `Done` |
+| ID | Title | Owner | Collab. | Labels | Depends | Acceptance criteria | Tests | Docs | Status |
+|---|---|---|---|---|---|---|---|---|---|
+| P0-T1 | Repo, config, governance | Rasool | Mohammad | foundation | – | typed settings, CODEOWNERS, PR/issue templates | unit config, CI files | README, collaboration | Verified |
+| P1-T1 | Compose stack + hardening + secrets bootstrap | Mohammad | Rasool | infra, security | P0-T1 | required secrets, cap_drop, read-only, localhost ports, migrate step | `test_infrastructure_config` | deployment | Verified* |
+| P2-T1 | Simulator with fault scenario + admin auth | Mohammad | Rasool | simulator | P1-T1 | metrics/logs, trigger/reset/execute, 401/503 | `test_simulator` | telemetry-contracts | Verified |
+| P3-T1 | Telemetry adapters + error semantics | Rasool | Mohammad | telemetry | P2-T1 | no-data ≠ 0, bounded, real scrape timestamps | `test_telemetry_adapters` | telemetry-contracts | Verified |
+| P4-T1 | LangGraph workflow, evidence-driven hypotheses | Rasool | – | ai | P3-T1 | bounded loops, grounded citations, resume | `tests/graph` | graph-workflow, ADR 0003 | Verified |
+| P4-T2 | Durable checkpointer | Rasool | Mohammad | ai, db | P5-T1 | survives restart | – | ADR 0003 | **Open** |
+| P5-T1 | Schema + migrations 0001–0004 | Rasool | – | db | P0-T1 | constraints, JSONB, audit immutability, zero drift | `test_postgres_integration` | data-model | Verified |
+| P6-T1 | Webhook, correlation, incident API | Rasool | Mohammad | backend | P5-T1 | async, one incident/service, resolved handling | `tests/integration`, `tests/database` | integration-contracts | Verified |
+| P7-T1 | Policy, approvals, RBAC | Rasool | – | security | P6-T1 | credential identity, immutable decisions, expiry | `tests/security`, remediation unit | security | Verified |
+| P8-T1 | Execution + verification | Rasool | – | safety | P7-T1 | claim-before-effect, preconditions, fresh samples | remediation + verification unit | architecture | Verified |
+| P9-T1 | Prometheus/Alertmanager chain | Mohammad | Rasool | monitoring | P2-T1 | rules fire, authenticated webhook | `monitoring/tests`, `test_monitoring_config` | deployment | Verified |
+| P10-T1 | Logging, metrics, tracing export | Rasool | Mohammad | observability | P6-T1 | redaction, `/metrics`, LangSmith env | unit | security | Verified |
+| P11-T1 | Evaluation suite | Rasool | – | ai, quality | P4-T1 | 7 scenarios, action + injection checks | `test_evaluation_and_tracing` | evaluation | Verified |
+| P12-T1 | CI/CD pipeline | Mohammad | Rasool | ci | all | 5 jobs, gates documented | `test_ci_workflow` | testing | Partial |
+| P12-T2 | Execute CI + compose smoke on GitHub | Mohammad | – | ci | P12-T1 | green run link | – | implementation-plan | **Open** |
+| P13-T1 | Edge hardening (TLS, rate limit) | Mohammad | Rasool | security | P1-T1 | documented reverse proxy config | – | security | **Open** |
+| P13-T2 | Key rotation / OIDC | Rasool | – | security | P7-T1 | rotation procedure or OIDC | – | security | **Open** |
+| P13-T3 | Retention job + scheduled backups | Mohammad | Rasool | ops, db | P5-T1 | scheduled, tested restore | – | data-model, deployment | **Open** |

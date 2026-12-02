@@ -1,5 +1,6 @@
 """Independent pre-execution authorization checks (LLM never self-authorizes)."""
 
+import re
 from datetime import UTC, datetime
 
 from pydantic import BaseModel
@@ -8,8 +9,9 @@ from app.db.models import ApprovalStatus
 from app.policies.remediation_policy import ActionRequest, evaluate_remediation_policy
 
 FORBIDDEN_AUTONOMOUS_APPROVERS: frozenset[str] = frozenset(
-    {"agent", "llm", "opspilot-agent", "system", "auto", "ai"}
+    {"agent", "llm", "opspilot-agent", "system", "auto", "ai", "bot", "opspilot"}
 )
+_IDENTITY_SPLIT = re.compile(r"[-_.:@/\s]+")
 
 
 class AuthorizationCheckResult(BaseModel):
@@ -24,7 +26,14 @@ class AuthorizationCheckResult(BaseModel):
 def validate_human_approver_identity(approver_id: str) -> tuple[bool, str]:
     """Ensure the approver identity is an explicit human operator and never the agent."""
     normalized = approver_id.strip().lower()
-    if not normalized or normalized in FORBIDDEN_AUTONOMOUS_APPROVERS:
+    tokens = [tok for tok in _IDENTITY_SPLIT.split(normalized) if tok]
+    # Reject exact names AND any identity whose leading token is an automation name
+    # (e.g. "agent-1", "system.admin", "llm_worker").
+    if (
+        not normalized
+        or normalized in FORBIDDEN_AUTONOMOUS_APPROVERS
+        or (tokens and tokens[0] in FORBIDDEN_AUTONOMOUS_APPROVERS)
+    ):
         return (
             False,
             f"Approver identity '{approver_id}' is forbidden; the LLM/agent may never "

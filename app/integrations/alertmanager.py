@@ -39,6 +39,14 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+def normalize_ends_at(ends_at: datetime | None) -> datetime | None:
+    """Treat Alertmanager's zero timestamp (0001-01-01) for firing alerts as 'not ended'."""
+    if ends_at is None:
+        return None
+    normalized = ensure_utc(ends_at)
+    return None if normalized.year <= 1 else normalized
+
+
 def is_alert_stale(
     item: AlertmanagerAlertItem,
     now_utc: datetime | None = None,
@@ -83,7 +91,7 @@ def normalize_alertmanager_item(item: AlertmanagerAlertItem) -> NormalizedAlertI
     )
 
     starts_utc = ensure_utc(item.startsAt)
-    ends_utc = ensure_utc(item.endsAt) if item.endsAt is not None else None
+    ends_utc = normalize_ends_at(item.endsAt)
 
     return NormalizedAlertInput(
         idempotency_key=build_alert_idempotency_key(item),

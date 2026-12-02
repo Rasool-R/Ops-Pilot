@@ -30,3 +30,6 @@ docs/
 logs/
 *.log
 tmp/
+.secrets/
+tests/
+evaluation/

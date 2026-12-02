@@ -12,7 +12,7 @@ def route_after_hypotheses(
     if state.step_count >= state.max_steps or state.retry_count > state.max_retries:
         return "produce_rca_report"
 
-    if state.needs_deeper_diagnostics and state.diagnostics_Queue:
+    if state.needs_deeper_diagnostics and state.diagnostics_queue:
         return "execute_diagnostics"
 
     return "produce_rca_report"
@@ -25,7 +25,7 @@ def route_after_reassessment(
     if state.step_count >= state.max_steps or state.retry_count > state.max_retries:
         return "produce_rca_report"
 
-    if state.needs_deeper_diagnostics and state.diagnostics_Queue:
+    if state.needs_deeper_diagnostics and state.diagnostics_queue:
         return "execute_diagnostics"
 
     return "produce_rca_report"

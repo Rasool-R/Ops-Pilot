@@ -22,11 +22,19 @@ groups:
           summary: "High p95 latency on order-service"
           description: "95th percentile HTTP latency on order-service exceeded 1000ms."
 
+      # The two operands carry different `service` labels (postgres vs order-service), so the
+      # join must ignore labels explicitly (`and on()`); a bare `and` never matches.
+      # The alert is attributed to order-service (the user-facing victim) so that all symptoms of
+      # one fault correlate into a single incident; `component` records the saturated resource.
       - alert: PostgresConnectionPoolSaturation
-        expr: pg_stat_activity_active_connections{service="postgres"} >= 95 and pg_pool_wait_time_ms{service="order-service"} > 1000
+        expr: >-
+          pg_stat_activity_active_connections{service="postgres"} >= 95
+          and on()
+          pg_pool_wait_time_ms{service="order-service"} > 1000
         for: 30s
         labels:
-          service_id: "postgres"
+          service_id: "order-service"
+          component: "postgres"
           severity: "CRITICAL"
         annotations:
           summary: "PostgreSQL active connections saturated with high pool wait time"

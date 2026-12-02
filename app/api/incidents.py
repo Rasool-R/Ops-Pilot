@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from app.api.security import OperatorDep, ViewerDep
 from app.db.models import Incident
 from app.db.repository import IncidentRepository, NormalizedAlertInput
 from app.db.session import get_db
@@ -115,6 +116,7 @@ def _to_detail(inc: Incident) -> IncidentDetailResponse:
 def ingest_alert_endpoint(
     payload: NormalizedAlertInput,
     db: DbSessionDep,
+    _principal: OperatorDep,
     auto_investigate: Annotated[bool, Query()] = True,
 ) -> IncidentDetailResponse:
     """Ingest a normalized alert idempotently and trigger or resume RCA investigation."""
@@ -129,6 +131,7 @@ def ingest_alert_endpoint(
 @router.get("", response_model=PaginatedIncidentsResponse)
 def list_incidents_endpoint(
     db: DbSessionDep,
+    _principal: ViewerDep,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> PaginatedIncidentsResponse:
@@ -148,6 +151,7 @@ def list_incidents_endpoint(
 def get_incident_endpoint(
     incident_id: str,
     db: DbSessionDep,
+    _principal: ViewerDep,
 ) -> IncidentDetailResponse:
     """Retrieve a single incident and its persisted RCA summary by ID."""
     repo = IncidentRepository(db)
@@ -164,6 +168,7 @@ def get_incident_endpoint(
 def investigate_or_resume_endpoint(
     incident_id: str,
     db: DbSessionDep,
+    _principal: OperatorDep,
 ) -> IncidentDetailResponse:
     """Run or safely resume an interrupted RCA investigation for an existing incident."""
     service = IncidentService(session=db)
@@ -181,6 +186,7 @@ def investigate_or_resume_endpoint(
 def get_incident_lifecycle_endpoint(
     incident_id: str,
     db: DbSessionDep,
+    _principal: ViewerDep,
 ) -> IncidentLifecycleView:
     """Return the complete end-to-end incident lifecycle, timelines, and dashboard links."""
     report_service = ReportService(session=db)
@@ -197,6 +203,7 @@ def get_incident_lifecycle_endpoint(
 def get_incident_report_endpoint(
     incident_id: str,
     db: DbSessionDep,
+    _principal: ViewerDep,
 ) -> dict[str, object]:
     """Retrieve the full structured RCA report for an incident."""
     repo = IncidentRepository(db)
@@ -219,6 +226,7 @@ def get_incident_report_endpoint(
 def get_incident_ui_endpoint(
     incident_id: str,
     db: DbSessionDep,
+    _principal: ViewerDep,
 ) -> HTMLResponse:
     """Render the operator HTML dashboard for end-to-end incident lifecycle inspection."""
     report_service = ReportService(session=db)

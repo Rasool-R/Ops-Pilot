@@ -1,13 +1,15 @@
 """Disposable e-commerce simulator with repeatable DB pool exhaustion scenario."""
 
+import secrets
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from app.config import get_settings, is_placeholder_secret
 from app.db.models import ServiceId
 
 
@@ -60,6 +62,25 @@ class SimulatorState:
 sim_state = SimulatorState()
 
 
+def require_admin_token(authorization: Annotated[str | None, Header()] = None) -> None:
+    """Fail-closed bearer check protecting state-changing simulator admin endpoints."""
+    configured = get_settings().SIMULATOR_ADMIN_TOKEN.get_secret_value()
+    if is_placeholder_secret(configured):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Simulator admin token is not configured.",
+        )
+    scheme, _, supplied = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not secrets.compare_digest(supplied, configured):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing simulator admin credentials.",
+        )
+
+
+AdminAuth = Depends(require_admin_token)
+
+
 def create_simulator_app() -> FastAPI:
     """Create the FastAPI disposable e-commerce simulator application."""
     sim = FastAPI(
@@ -77,7 +98,11 @@ def create_simulator_app() -> FastAPI:
             updated_at_utc=sim_state.updated_at_utc,
         )
 
-    @sim.post("/admin/scenario/trigger", response_model=ScenarioStateResponse)
+    @sim.post(
+        "/admin/scenario/trigger",
+        response_model=ScenarioStateResponse,
+        dependencies=[AdminAuth],
+    )
     def trigger_db_pool_scenario() -> ScenarioStateResponse:
         """Inject the MVP synthetic fault (elevated 5xx/latency via DB pool saturation)."""
         sim_state.set_mode(ScenarioMode.DB_POOL_EXHAUSTION)
@@ -87,7 +112,11 @@ def create_simulator_app() -> FastAPI:
             updated_at_utc=sim_state.updated_at_utc,
         )
 
-    @sim.post("/admin/scenario/reset", response_model=ScenarioStateResponse)
+    @sim.post(
+        "/admin/scenario/reset",
+        response_model=ScenarioStateResponse,
+        dependencies=[AdminAuth],
+    )
     def reset_scenario() -> ScenarioStateResponse:
         """Reset the simulator back to the baseline healthy state."""
         sim_state.set_mode(ScenarioMode.HEALTHY)
@@ -132,9 +161,7 @@ def create_simulator_app() -> FastAPI:
         for svc, (err_rate, latency, active_conn, pool_wait) in metrics_map.items():
             lines.append(f'http_requests_5xx_rate{{service="{svc}"}} {err_rate}')
             lines.append(f'http_request_latency_p95{{service="{svc}"}} {latency}')
-            lines.append(
-                f'pg_stat_activity_active_connections{{service="{svc}"}} {active_conn}'
-            )
+            lines.append(f'pg_stat_activity_active_connections{{service="{svc}"}} {active_conn}')
             lines.append(f'pg_pool_wait_time_ms{{service="{svc}"}} {pool_wait}')
 
         return "\n".join(lines) + "\n"
@@ -213,7 +240,11 @@ def create_simulator_app() -> FastAPI:
             "logs": entries[:limit],
         }
 
-    @sim.post("/admin/remediation/execute", response_model=RemediationTargetResponse)
+    @sim.post(
+        "/admin/remediation/execute",
+        response_model=RemediationTargetResponse,
+        dependencies=[AdminAuth],
+    )
     def execute_disposable_remediation(
         req: RemediationTargetRequest,
     ) -> RemediationTargetResponse:
@@ -231,10 +262,7 @@ def create_simulator_app() -> FastAPI:
                 timestamp_utc=sim_state.updated_at_utc,
             )
 
-        if (
-            req.action_type == "restart_service_container"
-            and req.target == ServiceId.ORDER_SERVICE
-        ):
+        if req.action_type == "restart_service_container" and req.target == ServiceId.ORDER_SERVICE:
             sim_state.set_mode(ScenarioMode.HEALTHY)
             return RemediationTargetResponse(
                 executed=True,

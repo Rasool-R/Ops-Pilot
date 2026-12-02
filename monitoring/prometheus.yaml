@@ -6,7 +6,8 @@ global:
     cluster: "opspilot-disposable"
 
 rule_files:
-  - "/etc/prometheus/alert_rules.yml"
+  # Must match the mount path in docker-compose.yaml (.yaml, not .yml).
+  - "/etc/prometheus/alert_rules.yaml"
 
 alerting:
   alertmanagers:
@@ -15,9 +16,9 @@ alerting:
             - "alertmanager:9093"
 
 scrape_configs:
-
+  # OpsPilot's own operational metrics (investigations, approvals, remediation outcomes).
   - job_name: "opspilot-app"
-    metrics_path: "/api/v1/health"
+    metrics_path: "/metrics"
     static_configs:
       - targets: ["opspilot-app:8000"]
 

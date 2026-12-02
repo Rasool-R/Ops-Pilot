@@ -1,0 +1,72 @@
+# promtool unit tests for alert_rules.yaml.
+#   promtool test rules monitoring/tests/alert_rules_test.yaml
+# Regression: the pool-saturation alert once used a bare `and` between series with different
+# `service` labels and therefore never fired.
+rule_files:
+  - ../alert_rules.yaml
+
+evaluation_interval: 15s
+
+tests:
+  - name: fault_fires_all_three_alerts_attributed_to_order_service
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_active_connections{service="postgres"}'
+        values: '100x10'
+      - series: 'pg_pool_wait_time_ms{service="order-service"}'
+        values: '3500x10'
+      - series: 'http_requests_5xx_rate{service="order-service"}'
+        values: '0.24x10'
+      - series: 'http_request_latency_p95{service="order-service"}'
+        values: '2400x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgresConnectionPoolSaturation
+        exp_alerts:
+          - exp_labels:
+              service_id: order-service
+              component: postgres
+              severity: CRITICAL
+              service: postgres
+            exp_annotations:
+              summary: "PostgreSQL active connections saturated with high pool wait time"
+              description: "Active connections reached pool capacity and pool wait time exceeded 1000ms."
+      - eval_time: 2m
+        alertname: OrderServiceHigh5xxRate
+        exp_alerts:
+          - exp_labels:
+              service_id: order-service
+              severity: CRITICAL
+              service: order-service
+            exp_annotations:
+              summary: "Elevated HTTP 5xx error rate detected on order-service"
+              description: "5xx error ratio on order-service exceeded 5% threshold."
+      - eval_time: 2m
+        alertname: OrderServiceHighLatencyP95
+        exp_alerts:
+          - exp_labels:
+              service_id: order-service
+              severity: HIGH
+              service: order-service
+            exp_annotations:
+              summary: "High p95 latency on order-service"
+              description: "95th percentile HTTP latency on order-service exceeded 1000ms."
+
+  - name: healthy_baseline_fires_nothing
+    interval: 15s
+    input_series:
+      - series: 'pg_stat_activity_active_connections{service="postgres"}'
+        values: '26x10'
+      - series: 'pg_pool_wait_time_ms{service="order-service"}'
+        values: '4x10'
+      - series: 'http_requests_5xx_rate{service="order-service"}'
+        values: '0.001x10'
+      - series: 'http_request_latency_p95{service="order-service"}'
+        values: '120x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PostgresConnectionPoolSaturation
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OrderServiceHigh5xxRate
+        exp_alerts: []

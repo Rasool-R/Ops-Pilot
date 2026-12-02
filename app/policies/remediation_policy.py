@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.agents.schemas import RiskLevel
 from app.db.models import ApprovalStatus, ServiceId
+from app.policies.preconditions import parse_precondition
 
 
 class AllowedActionType(StrEnum):
@@ -46,9 +47,7 @@ ACTION_CATALOG: dict[AllowedActionType, ActionCatalogEntry] = {
         default_risk_level=RiskLevel.HIGH,
         requires_human_approval=True,
         allowed_parameter_keys=frozenset({"grace_period_seconds"}),
-        rollback_plan=(
-            "Re-deploy previous healthy container image tag and reset traffic routing."
-        ),
+        rollback_plan=("Re-deploy previous healthy container image tag and reset traffic routing."),
     ),
 }
 
@@ -105,8 +104,7 @@ def evaluate_remediation_policy(request: ActionRequest) -> PolicyEvaluationResul
             allowed=False,
             violation_code="TARGET_NOT_PERMITTED_FOR_ACTION",
             reason=(
-                f"Target '{typed_target.value}' is not permitted for action "
-                f"'{typed_action.value}'."
+                f"Target '{typed_target.value}' is not permitted for action '{typed_action.value}'."
             ),
         )
 
@@ -124,6 +122,14 @@ def evaluate_remediation_policy(request: ActionRequest) -> PolicyEvaluationResul
             allowed=False,
             violation_code="MISSING_PRECONDITIONS",
             reason="Remediation action requests must declare verifiable preconditions.",
+        )
+
+    unparseable = [p for p in request.preconditions if parse_precondition(p) is None]
+    if unparseable:
+        return PolicyEvaluationResult(
+            allowed=False,
+            violation_code="UNEVALUABLE_PRECONDITION",
+            reason=f"Preconditions must be machine-checkable; rejected: {unparseable}",
         )
 
     return PolicyEvaluationResult(

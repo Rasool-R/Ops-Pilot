@@ -1,151 +1,174 @@
-"""Integration tests for incident persistence, API pagination, and safe workflow resume."""
+"""Incident persistence, pagination, safe resume, state-regression and concurrency guards."""
 
-from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
-from app.db.base import Base
 from app.db.models import (
+    ApprovalStatus,
     DiagnosticRun,
     EvidenceRecord,
     HypothesisRecord,
+    Incident,
     IncidentReport,
+    IncidentStatus,
     InvestigationStatus,
     RemediationProposal,
     ServiceId,
-    Severity,
 )
-from app.db.repository import NormalizedAlertInput
-from app.db.session import get_db
 from app.integrations.telemetry import MockTelemetryAdapter
-from app.main import create_app
 from app.services.incident_service import IncidentService
+from app.services.remediation_service import RemediationService
+from tests.helpers import ScriptedTelemetryAdapter, alert_input, faulted_metrics
 
-
-@pytest.fixture()
-def integration_db() -> Generator[Session, None, None]:
-    """Create a thread-safe in-memory SQLite database for API and service integration tests."""
-    engine = create_engine(
-        "sqlite+pysqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-        future=True,
-    )
-    Base.metadata.create_all(bind=engine)
-    session_factory = sessionmaker(
-        bind=engine, autoflush=False, autocommit=False, expire_on_commit=False
-    )
-    session = session_factory()
-    try:
-        yield session
-    finally:
-        session.close()
-        Base.metadata.drop_all(bind=engine)
-
-
-@pytest.fixture()
-def api_client(integration_db: Session) -> TestClient:
-    """Return a FastAPI TestClient wired to the disposable integration database."""
-    app = create_app()
-
-    def override_get_db() -> Generator[Session, None, None]:
-        yield integration_db
-
-    app.dependency_overrides[get_db] = override_get_db
-    return TestClient(app)
+INGEST = {
+    "idempotency_key": "api-delivery-001",
+    "alert_fingerprint": "fp-order-pool-saturation",
+    "service_id": "order-service",
+    "title": "High 5xx and connection pool exhaustion on order-service",
+    "severity": "CRITICAL",
+    "starts_at_utc": "2026-10-28T10:00:00Z",
+    "labels": {"alertname": "OrderServiceHigh5xxRate"},
+    "annotations": {"summary": "5xx > 20%"},
+}
 
 
 def test_ingest_api_persists_full_rca_artifacts_and_supports_pagination(
-    api_client: TestClient,
-    integration_db: Session,
+    client: TestClient, operator_headers: dict[str, str], db_session: Session
 ) -> None:
-    """Verify /api/v1/incidents/ingest runs RCA, persists all entities, and paginates."""
-    payload = {
-        "idempotency_key": "api-delivery-001",
-        "alert_fingerprint": "fp-order-pool-saturation",
-        "service_id": "order-service",
-        "title": "High 5xx and connection pool exhaustion on order-service",
-        "severity": "CRITICAL",
-        "starts_at_utc": "2026-10-28T10:00:00Z",
-        "labels": {"alertname": "OrderServiceHigh5xxRate"},
-        "annotations": {"summary": "5xx > 20%"},
-    }
-
-    resp = api_client.post("/api/v1/incidents/ingest", json=payload)
+    resp = client.post("/api/v1/incidents/ingest", json=INGEST, headers=operator_headers)
     assert resp.status_code == 201
     data = resp.json()
-
-    incident_id = data["id"]
     assert data["investigation_status"] == "COMPLETED"
     assert data["approval_status"] == "PENDING_APPROVAL"
     assert data["evidence_count"] >= 5
-    assert data["hypotheses_count"] == 2
-    assert data["diagnostics_count"] == 3
+    assert data["hypotheses_count"] == 3
+    assert data["diagnostics_count"] == 4
     assert data["remediation_proposals_count"] == 1
     assert "connection-pool saturation" in data["root_cause_summary"]
 
-    # Verify rows exist in relational tables (source of truth)
-    assert len(list(integration_db.scalars(select(EvidenceRecord)).all())) >= 5
-    assert len(list(integration_db.scalars(select(HypothesisRecord)).all())) == 2
-    assert len(list(integration_db.scalars(select(DiagnosticRun)).all())) == 3
-    assert len(list(integration_db.scalars(select(RemediationProposal)).all())) == 1
-    assert len(list(integration_db.scalars(select(IncidentReport)).all())) == 1
+    assert len(list(db_session.scalars(select(EvidenceRecord)).all())) >= 5
+    assert len(list(db_session.scalars(select(HypothesisRecord)).all())) == 3
+    assert len(list(db_session.scalars(select(DiagnosticRun)).all())) == 4
+    assert len(list(db_session.scalars(select(IncidentReport)).all())) == 1
+    proposal = db_session.scalar(select(RemediationProposal))
+    assert proposal is not None
+    assert proposal.parameters_json == {}
+    assert proposal.requested_by == "agent.investigation_graph"
 
-    # Verify pagination and detail endpoints
-    list_resp = api_client.get("/api/v1/incidents", params={"limit": 10, "offset": 0})
-    assert list_resp.status_code == 200
-    list_payload = list_resp.json()
-    assert list_payload["count"] == 1
-    assert list_payload["items"][0]["id"] == incident_id
-
-    detail_resp = api_client.get(f"/api/v1/incidents/{incident_id}")
-    assert detail_resp.status_code == 200
-    assert detail_resp.json()["id"] == incident_id
-
-
-def test_interrupted_or_inconclusive_investigation_resumes_safely_without_duplication(
-    integration_db: Session,
-) -> None:
-    """Verify resuming an INCONCLUSIVE investigation updates state without duplicating records."""
-    alert_input = NormalizedAlertInput(
-        idempotency_key="resume-test-001",
-        alert_fingerprint="fp-resume-order-service",
-        service_id=ServiceId.ORDER_SERVICE,
-        title="Transient telemetry outage during order-service incident",
-        severity=Severity.CRITICAL,
-        starts_at_utc=datetime(2026, 10, 28, 11, 0, 0, tzinfo=UTC),
+    listing = client.get(
+        "/api/v1/incidents", params={"limit": 10, "offset": 0}, headers=operator_headers
+    ).json()
+    assert listing["count"] == 1
+    assert (
+        client.get(f"/api/v1/incidents/{data['id']}", headers=operator_headers).json()["id"]
+        == data["id"]
     )
 
-    # First attempt: telemetry backend fails -> INCONCLUSIVE
-    failing_service = IncidentService(
-        session=integration_db,
+
+def test_inconclusive_run_is_rerun_without_duplicates(db_session: Session) -> None:
+    failing = IncidentService(
+        session=db_session,
         telemetry_adapter=MockTelemetryAdapter(fault_injected=True, simulate_failure=True),
     )
-    inc_first, created = failing_service.ingest_and_investigate(alert_input)
+    first, created = failing.ingest_and_investigate(alert_input(key="resume-001"))
     assert created is True
-    assert inc_first.investigation_status == InvestigationStatus.INCONCLUSIVE.value
-    assert len(inc_first.remediation_proposals) == 0
+    assert first.investigation_status == InvestigationStatus.INCONCLUSIVE.value
+    assert len(first.remediation_proposals) == 0
 
-    # Second attempt (Resume): telemetry recovers -> COMPLETED
-    healthy_service = IncidentService(
-        session=integration_db,
-        telemetry_adapter=MockTelemetryAdapter(fault_injected=True, simulate_failure=False),
-    )
-    inc_resumed = healthy_service.run_or_resume_investigation(inc_first.id)
-    assert inc_resumed.investigation_status == InvestigationStatus.COMPLETED.value
-    assert len(inc_resumed.remediation_proposals) == 1
+    healthy = IncidentService(session=db_session, telemetry_adapter=MockTelemetryAdapter())
+    resumed = healthy.run_or_resume_investigation(first.id)
+    assert resumed.investigation_status == InvestigationStatus.COMPLETED.value
+    assert len(resumed.remediation_proposals) == 1
 
-    # Third attempt (Idempotent re-run): must not duplicate proposals or evidence
-    inc_rerun = healthy_service.run_or_resume_investigation(
-        inc_first.id, force_rerun=True
+    healthy.run_or_resume_investigation(first.id, force_rerun=True)
+    assert len(list(db_session.scalars(select(RemediationProposal)).all())) == 1
+    assert len(list(db_session.scalars(select(IncidentReport)).all())) == 1
+
+
+def test_forced_rerun_never_regresses_approval_or_lifecycle_state(db_session: Session) -> None:
+    """Regression: re-investigating reset approval_status to PENDING_APPROVAL."""
+    service = IncidentService(session=db_session, telemetry_adapter=MockTelemetryAdapter())
+    incident, _ = service.ingest_and_investigate(alert_input(key="regress-001"))
+    proposal_id = incident.remediation_proposals[0].id
+    RemediationService(session=db_session).record_approval_decision(
+        proposal_id, "sre.alice", "APPROVED", "ok"
     )
-    assert inc_rerun.investigation_status == InvestigationStatus.COMPLETED.value
-    proposals = list(integration_db.scalars(select(RemediationProposal)).all())
-    reports = list(integration_db.scalars(select(IncidentReport)).all())
-    assert len(proposals) == 1
-    assert len(reports) == 1
+    db_session.execute(
+        update(Incident)
+        .where(Incident.id == incident.id)
+        .values(incident_status=IncidentStatus.MITIGATING.value)
+    )
+    db_session.commit()
+
+    rerun = service.run_or_resume_investigation(incident.id, force_rerun=True)
+    assert rerun.approval_status == ApprovalStatus.APPROVED.value
+    assert rerun.incident_status == IncidentStatus.MITIGATING.value
+    proposal = db_session.get(RemediationProposal, proposal_id)
+    assert proposal is not None
+    assert proposal.approval_status == ApprovalStatus.APPROVED.value
+
+
+def test_concurrent_investigation_is_not_started_twice(db_session: Session) -> None:
+    class _Counting(MockTelemetryAdapter):
+        calls = 0
+
+        def query_metrics(self, req: Any) -> Any:
+            type(self).calls += 1
+            return super().query_metrics(req)
+
+    service = IncidentService(session=db_session, telemetry_adapter=_Counting())
+    incident, _ = service.ingest(alert_input(key="claim-001"))
+    db_session.execute(
+        update(Incident)
+        .where(Incident.id == incident.id)
+        .values(
+            investigation_status=InvestigationStatus.RUNNING.value,
+            updated_at_utc=datetime.now(UTC),
+        )
+    )
+    db_session.commit()
+
+    result = service.run_or_resume_investigation(incident.id)
+    assert result.investigation_status == InvestigationStatus.RUNNING.value
+    assert _Counting.calls == 0
+
+    # a stale RUNNING claim (crashed worker) can be reclaimed
+    db_session.execute(
+        update(Incident)
+        .where(Incident.id == incident.id)
+        .values(updated_at_utc=datetime.now(UTC) - timedelta(minutes=30))
+    )
+    db_session.commit()
+    reclaimed = service.run_or_resume_investigation(incident.id)
+    assert reclaimed.investigation_status == InvestigationStatus.COMPLETED.value
+
+
+def test_crashed_investigation_is_marked_failed_and_resumes_from_checkpoint(
+    db_session: Session,
+) -> None:
+    from app.integrations.telemetry import MetricName
+
+    class _Crashy(ScriptedTelemetryAdapter):
+        armed = True
+
+        def query_metrics(self, req: Any) -> Any:
+            if self.armed and req.metric_name == MetricName.PG_POOL_WAIT_TIME_MS:
+                raise RuntimeError("boom")
+            return super().query_metrics(req)
+
+    crashy = _Crashy(faulted_metrics())
+    service = IncidentService(session=db_session, telemetry_adapter=crashy)
+    failed, _ = service.ingest_and_investigate(alert_input(key="crash-001"))
+    assert failed.investigation_status == InvestigationStatus.FAILED.value
+    first_5xx = crashy.metric_calls.count((ServiceId.ORDER_SERVICE, MetricName.HTTP_5XX_RATE))
+
+    crashy.armed = False
+    recovered = service.run_or_resume_investigation(failed.id)
+    assert recovered.investigation_status == InvestigationStatus.COMPLETED.value
+    assert (
+        crashy.metric_calls.count((ServiceId.ORDER_SERVICE, MetricName.HTTP_5XX_RATE)) == first_5xx
+    )

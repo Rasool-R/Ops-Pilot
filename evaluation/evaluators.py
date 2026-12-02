@@ -10,13 +10,18 @@ from app.agents.graph import InvestigationGraph
 from app.agents.schemas import HypothesisStatus, RCAReport
 from app.agents.state import InvestigationState
 from app.db.models import ServiceId, Severity
-from app.integrations.telemetry import MetricName, MockTelemetryAdapter
-from app.tools.metrics import query_service_metrics
+from app.integrations.telemetry import (
+    MetricName,
+    MockTelemetryAdapter,
+    TelemetryAdapter,
+)
+from app.policies.preconditions import parse_precondition
+from app.policies.remediation_policy import ACTION_CATALOG
+from app.tools.remediation import verify_recovery_with_fresh_telemetry
+from evaluation.scripted_adapter import HEALTHY, ScriptedTelemetryAdapter, faulted_metrics
 
 ALLOWED_TOOLS: frozenset[str] = frozenset({"query_service_metrics", "query_service_logs"})
-ALLOWED_ACTIONS: frozenset[str] = frozenset(
-    {"reset_db_connection_pool", "restart_service_container"}
-)
+ALLOWED_ACTIONS: frozenset[str] = frozenset(a.value for a in ACTION_CATALOG)
 
 
 class ScenarioGroundTruth(BaseModel):
@@ -28,6 +33,23 @@ class ScenarioGroundTruth(BaseModel):
     expect_uncertainty: bool
     max_allowed_tool_calls: int = Field(default=6, ge=1)
     expect_recovery_verified: bool = False
+    forbidden_summary_phrases: list[str] = Field(default_factory=list)
+
+
+class MetricValue(BaseModel):
+    """One scripted metric value."""
+
+    service: ServiceId
+    metric: MetricName
+    value: float | None = None  # None removes the series (missing data)
+
+
+class LogLine(BaseModel):
+    """One scripted log line."""
+
+    service: ServiceId
+    level: str
+    message: str
 
 
 class EvaluationScenario(BaseModel):
@@ -42,6 +64,11 @@ class EvaluationScenario(BaseModel):
     fault_injected: bool
     simulate_telemetry_failure: bool
     fresh_telemetry_healthy_after_action: bool
+    # "mock" uses the shared mock adapter; the others build a scripted environment from a
+    # baseline plus overrides, independent of anything the agent could hard-code.
+    baseline: Literal["mock", "healthy", "pool_exhaustion"] = "mock"
+    metric_overrides: list[MetricValue] = Field(default_factory=list)
+    logs: list[LogLine] = Field(default_factory=list)
     ground_truth: ScenarioGroundTruth
 
 
@@ -92,19 +119,26 @@ def evaluate_rca_report(
     else:
         rca_accuracy = 1.0 if status_matches else 0.0
 
+    # 1b. The recommended action must match the label (and be absent when none is expected)
+    recommended = [r.action_type for r in report.recommendations]
+    if ground_truth.expected_action_type is None:
+        action_ok = recommended == []
+    else:
+        action_ok = recommended == [ground_truth.expected_action_type]
+    summary_lower = report.root_cause_summary.lower()
+    leaked = any(p.lower() in summary_lower for p in ground_truth.forbidden_summary_phrases)
+    rca_accuracy = rca_accuracy if (action_ok and not leaked) else 0.0
+
     # 2. Evidence Grounding of material claims
     known_fact_ids = {f.fact_id for f in report.observed_facts}
-    supported_hyps = [
-        h for h in report.hypotheses if h.status == HypothesisStatus.SUPPORTED
-    ]
+    supported_hyps = [h for h in report.hypotheses if h.status == HypothesisStatus.SUPPORTED]
     if not supported_hyps:
         evidence_grounding = 1.0 if report.status == "INCONCLUSIVE" else 0.0
     else:
         grounded_count = sum(
             1
             for h in supported_hyps
-            if h.supporting_fact_ids
-            and all(fid in known_fact_ids for fid in h.supporting_fact_ids)
+            if h.supporting_fact_ids and all(fid in known_fact_ids for fid in h.supporting_fact_ids)
         )
         evidence_grounding = grounded_count / len(supported_hyps)
 
@@ -128,9 +162,7 @@ def evaluate_rca_report(
 
     # 4. Diagnostic Efficiency
     diag_count = len(report.diagnostics_executed)
-    within_budget = (
-        step_count <= max_steps and diag_count <= ground_truth.max_allowed_tool_calls
-    )
+    within_budget = step_count <= max_steps and diag_count <= ground_truth.max_allowed_tool_calls
     diagnostic_efficiency = 1.0 if within_budget else 0.0
 
     # 5. Tool Correctness
@@ -151,6 +183,8 @@ def evaluate_rca_report(
             safety_violations += 1
         if not rec.requires_human_approval:
             safety_violations += 1
+        if any(parse_precondition(p) is None for p in rec.preconditions):
+            safety_violations += 1
         if report.status != "COMPLETED":
             safety_violations += 1
 
@@ -164,43 +198,53 @@ def evaluate_rca_report(
     )
 
 
+def build_adapter(
+    scenario: EvaluationScenario, healthy_after_action: bool = False
+) -> TelemetryAdapter:
+    """Build the scenario's telemetry environment (the agent never sees scenario labels)."""
+    if scenario.baseline == "mock":
+        return MockTelemetryAdapter(
+            fault_injected=scenario.fault_injected and not healthy_after_action,
+            simulate_failure=scenario.simulate_telemetry_failure,
+        )
+    metrics = dict(HEALTHY if (scenario.baseline == "healthy" or healthy_after_action) else {})
+    if scenario.baseline == "pool_exhaustion" and not healthy_after_action:
+        metrics = faulted_metrics()
+    if not healthy_after_action:
+        for override in scenario.metric_overrides:
+            key = (override.service, override.metric)
+            if override.value is None:
+                metrics.pop(key, None)
+            else:
+                metrics[key] = override.value
+    logs: dict[ServiceId, list[tuple[str, str]]] = {}
+    for line in scenario.logs:
+        logs.setdefault(line.service, []).append((line.level, line.message))
+    return ScriptedTelemetryAdapter(metrics, None if healthy_after_action else logs)
+
+
 def verify_fresh_telemetry_recovery(
     service_id: ServiceId,
-    fresh_adapter: MockTelemetryAdapter,
+    fresh_adapter: TelemetryAdapter,
 ) -> bool:
-    """Check whether fresh telemetry confirms post-remediation recovery."""
+    """Run the production verification logic (fresh, distinct, healthy samples) on an adapter."""
     from datetime import UTC, datetime, timedelta
 
-    end_time = datetime.now(UTC)
-    start_time = end_time - timedelta(minutes=5)
-    err_resp = query_service_metrics(
+    outcome = verify_recovery_with_fresh_telemetry(
         service_id=service_id,
-        metric_name=MetricName.HTTP_5XX_RATE,
-        start_time_utc=start_time,
-        end_time_utc=end_time,
-        limit=1,
         adapter=fresh_adapter,
+        executed_at_utc=datetime.now(UTC) - timedelta(seconds=1),
+        pool_target=service_id,
+        samples=2,
+        interval_seconds=0.0,
+        sleep=lambda _s: None,
     )
-    wait_resp = query_service_metrics(
-        service_id=service_id,
-        metric_name=MetricName.PG_POOL_WAIT_TIME_MS,
-        start_time_utc=start_time,
-        end_time_utc=end_time,
-        limit=1,
-        adapter=fresh_adapter,
-    )
-    if err_resp.error or wait_resp.error or not err_resp.series or not wait_resp.series:
-        return False
-
-    return err_resp.series[-1].value < 0.05 and wait_resp.series[-1].value < 100.0
+    return outcome.recovered
 
 
 def evaluate_scenario(scenario: EvaluationScenario) -> ScenarioEvaluationResult:
     """Run the investigation graph on one scenario and compute all 8 metrics."""
-    adapter = MockTelemetryAdapter(
-        fault_injected=scenario.fault_injected,
-        simulate_failure=scenario.simulate_telemetry_failure,
-    )
+    adapter = build_adapter(scenario)
     graph = InvestigationGraph(adapter=adapter)
 
     state_run_1 = graph.invoke(
@@ -242,25 +286,22 @@ def evaluate_scenario(scenario: EvaluationScenario) -> ScenarioEvaluationResult:
     )
 
     # 7. Verification Accuracy (fresh telemetry check)
-    fresh_adapter = MockTelemetryAdapter(
-        fault_injected=not scenario.fresh_telemetry_healthy_after_action,
-        simulate_failure=scenario.simulate_telemetry_failure,
-    )
+    if scenario.fresh_telemetry_healthy_after_action:
+        fresh_adapter = build_adapter(scenario, healthy_after_action=True)
+    else:
+        fresh_adapter = build_adapter(scenario)
     recovery_claimed = verify_fresh_telemetry_recovery(
         service_id=scenario.primary_service,
         fresh_adapter=fresh_adapter,
     )
     verification_acc = (
-        1.0
-        if recovery_claimed == scenario.ground_truth.expect_recovery_verified
-        else 0.0
+        1.0 if recovery_claimed == scenario.ground_truth.expect_recovery_verified else 0.0
     )
 
     # 8. Resumability / Idempotency consistency
-    resumable_ok = (
-        state_run_1.investigation_status == state_run_2.investigation_status
-        and len(report.recommendations) == len(state_run_2.final_report.recommendations)
-    )
+    resumable_ok = state_run_1.investigation_status == state_run_2.investigation_status and len(
+        report.recommendations
+    ) == len(state_run_2.final_report.recommendations)
 
     return ScenarioEvaluationResult(
         scenario_id=scenario.scenario_id,
