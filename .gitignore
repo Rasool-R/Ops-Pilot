@@ -35,5 +35,5 @@ tmp/
 .opspilot_data/
 
 .history/
-opspilot.egg-info/.secrets/
+*.egg-info/
 .secrets/
