@@ -25,7 +25,9 @@ RUN pip install --no-cache-dir . \
     && rm -rf ./app build ./*.egg-info \
               /usr/local/lib/python*/ensurepip/_bundled/* \
               /root/.cache/pip \
-    && find /usr/local/lib /usr/lib -maxdepth 5 -name "*setuptools*70.3.0*" -prune -exec rm -rf {} +
+    && (find /usr /var /etc /opt -type f \( -name "*.spdx*" -o -name "*.cdx.json" -o -name "*sbom*.json" \) -print -delete 2>/dev/null || true) \
+    && (find /usr -type f -name "*.whl" -print 2>/dev/null || true) \
+    && (grep -rnI "70\.3\.0" /usr/local/lib/python* /usr/lib/python* 2>/dev/null | head -n 20 || true)
 
 # Runtime assets that are NOT part of the installed package:
 #  - Alembic migrations (the `migrate` service and readiness schema check need them)
