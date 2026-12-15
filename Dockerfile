@@ -8,6 +8,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# OS security updates and upgraded Python packaging tools (cached before app source)
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0"
+
 # Non-root system user (container hardening)
 RUN groupadd --system --gid 10001 opspilot && \
     useradd --system --uid 10001 --gid opspilot --create-home opspilot
@@ -15,13 +21,11 @@ RUN groupadd --system --gid 10001 opspilot && \
 # Dependency/metadata first for layer caching, then application sources
 COPY pyproject.toml README.md ./
 COPY app ./app
-RUN apt-get update \
-    && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir --upgrade "pip" "setuptools>=78.1.1" "wheel>=0.46.2" "jaraco.context>=6.1.0"
-RUN pip install --upgrade pip && \
-    pip install . && \
-    rm -rf ./app build ./*.egg-info
+RUN pip install --no-cache-dir . \
+    && rm -rf ./app build ./*.egg-info \
+              /usr/local/lib/python*/ensurepip/_bundled/* \
+              /root/.cache/pip \
+    && find /usr/local/lib /usr/lib -maxdepth 5 -name "*setuptools*70.3.0*" -prune -exec rm -rf {} +
 
 # Runtime assets that are NOT part of the installed package:
 #  - Alembic migrations (the `migrate` service and readiness schema check need them)
